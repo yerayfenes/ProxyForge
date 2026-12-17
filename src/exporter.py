@@ -328,7 +328,7 @@ class Exporter:
             if not pairs:
                 continue
             fronts, backs = self._expand_paired_slots(pairs)
-            writer = PdfWriter()
+            writer = PdfWriter(square_corners=True)
             tone = self.foil_tone if foil else None
             for start in range(0, len(fronts), per_page):
                 for is_back, slots in ((False, fronts), (True, backs)):
