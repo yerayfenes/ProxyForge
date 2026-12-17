@@ -941,7 +941,8 @@ class Soriano:
                     continue
                 dpi = (estimate_print_dpi(item.front_path) or 0) if self.valid(item.front_path) else 0
                 options = [ArtOption.model_validate(v) for v in self.catalog.get(self.lookup_name(card), [])]
-                eligible = [o.value for o in options if self.option_dpi(o) > dpi and o.value != card.art]
+                eligible = [o.value for o in options if self.option_dpi(o) > dpi
+                            and (o.value != card.art or not self.valid(item.front_path))]
                 if eligible:
                     candidates.setdefault(k, (i, dpi, card, eligible))
 
