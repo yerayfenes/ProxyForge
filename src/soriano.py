@@ -18,6 +18,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from .exporter import Exporter, estimate_print_dpi, _source_bleed_mm
 from .padding import analyze_padding
+from .previews import PreviewCache
 from .models import ArtOption, DeckCard, ResolvedCard
 from .art_style import DEFAULT_STYLE, style_from_option, style_rank
 from .image_bank import card_name, name_key, filename, write_png
@@ -46,6 +47,7 @@ class Soriano:
         self.cache.mkdir(parents=True, exist_ok=True)
         self.downloads = self.cache / '.downloads'
         self.downloads.mkdir(exist_ok=True)
+        self.previews = PreviewCache(self.output / ".preview-cache")
         self.exporter = Exporter(
             self.strategy, str(self.output / "mtg"), soriano=True, shared_images_dir=self.downloads,
             strategy_factory=lambda name: LocalStrategy(str(self.images))
@@ -82,7 +84,9 @@ class Soriano:
                 self.art_style = {"source": saved["source"], "frame": saved["frame"]}
         except (OSError, ValueError):
             pass
+        logging.info("Checking shared artwork bank and saved projects…")
         self.migrate_name_bank()
+        logging.info("Artwork bank ready (%d records)", len(self.selections))
 
     @staticmethod
     def art_key(name):
@@ -558,8 +562,9 @@ class Soriano:
                                   (item.front_path, item.back_path) if path))
         if p.common_back not in paths:
             paths.append(p.common_back)
-        with ThreadPoolExecutor(max_workers=min(4, self.workers)) as pool:
-            padding = dict(zip(paths, pool.map(self.padding_info, paths)))
+        with ThreadPoolExecutor(max_workers=min(8, self.workers)) as pool:
+            info = dict(zip(paths, pool.map(self.previews.info, paths)))
+        padding = {path: meta["padding"] if meta else None for path, meta in info.items()}
         entries = []
         for i, item in enumerate(p.resolved):
             card = item.card
@@ -575,7 +580,7 @@ class Soriano:
                 "clean_name": _parse_card_reference(self.lookup_name(card))[0],
                 "back_clean_name": _parse_card_reference(self.lookup_name(card, "back"))[0] if card.back_name else None,
                 "versions": len(self.catalog[self.lookup_name(card)]) if self.lookup_name(card) in self.catalog else None,
-                "dpi": estimate_print_dpi(item.front_path) if front else None,
+                "dpi": (info.get(item.front_path) or {}).get("dpi") if front else None,
                 "padding": padding.get(item.front_path),
                 "back_padding": padding.get(item.back_path),
             })
