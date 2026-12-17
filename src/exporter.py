@@ -6,6 +6,8 @@ import hashlib
 import logging
 import re
 from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 from pathlib import Path
 from typing import NamedTuple
 
@@ -133,6 +135,8 @@ class Exporter:
         self.card_gap_mm = SORIANO_GAP_MM if soriano else card_gap_mm
         self.soriano = soriano
         self.shared_images_dir = shared_images_dir
+        # Striped locks keep two workers from writing the same cached face.
+        self._image_locks = [Lock() for _ in range(128)]
         self.bleed_mm = SORIANO_BLEED_MM if soriano else BLEED_MM
         self.target_dpi = target_dpi
         self.foil_tone = foil_tone
@@ -177,6 +181,7 @@ class Exporter:
         deck_name: str,
         cards: list[DeckCard],
         on_progress: Callable[[int, int, DeckCard], None] | None = None,
+        *, workers: int = 1,
     ) -> list[ResolvedCard]:
         """Download phase: fetch every unique face image once.
 
@@ -208,6 +213,17 @@ class Exporter:
         cards = self._expand_cards(cards)
         # Let each strategy batch its lookups (e.g. one MPC search per deck).
         self._prefetch(cards)
+        if workers > 1 and len(cards) > 1:
+            # All metadata prefetch happens above; results retain deck order.
+            # The caller opts in only for thread-safe strategies.
+            with ThreadPoolExecutor(max_workers=min(workers, len(cards))) as pool:
+                results = pool.map(lambda card: self._resolve_card(card, images_dir, {}), cards)
+                resolved = []
+                for index, result in enumerate(results):
+                    resolved.append(result)
+                    if on_progress is not None:
+                        on_progress(index, len(cards), cards[index])
+                return resolved
         unique: dict[str, Path] = {}
         resolved: list[ResolvedCard] = []
         for index, card in enumerate(cards):
@@ -510,22 +526,23 @@ class Exporter:
         if key in unique:
             return unique[key]
         image_path = images_dir / f"{key}.png"
-        if not image_path.exists():
-            logger.info("Fetching image for '%s'...", name)
-            if own_file:
-                strategy = self._strategy_for("local")
-                source_name, source_art = art[len(FILE_ART_PREFIX):], None
-            else:
-                strategy = self._strategy_for(tcg)
-                source_name, source_art = name, art
-            ok = strategy is not None and strategy.fetch_card_image(
-                source_name, str(image_path), art=source_art
-            )
-            if not ok:
-                logger.warning("Failed to fetch image for '%s'", name)
-                if image_path.exists():
-                    image_path.unlink(missing_ok=True)
-                return None
+        with self._image_locks[hash(key) % len(self._image_locks)]:
+            if not image_path.exists():
+                logger.info("Fetching image for '%s'...", name)
+                if own_file:
+                    strategy = self._strategy_for("local")
+                    source_name, source_art = art[len(FILE_ART_PREFIX):], None
+                else:
+                    strategy = self._strategy_for(tcg)
+                    source_name, source_art = name, art
+                ok = strategy is not None and strategy.fetch_card_image(
+                    source_name, str(image_path), art=source_art
+                )
+                if not ok:
+                    logger.warning("Failed to fetch image for '%s'", name)
+                    if image_path.exists():
+                        image_path.unlink(missing_ok=True)
+                    return None
         unique[key] = image_path
         return image_path
 
@@ -631,15 +648,16 @@ class Exporter:
         if key in unique:
             return unique[key]
         image_path = images_dir / f"{key}.png"
-        if not image_path.exists():
-            if not strategy.fetch_card_back_image(
-                name, str(image_path), art=art
-            ):
-                if image_path.exists():
-                    image_path.unlink(missing_ok=True)
-                return None
+        with self._image_locks[hash(key) % len(self._image_locks)]:
             if not image_path.exists():
-                return None
+                if not strategy.fetch_card_back_image(
+                    name, str(image_path), art=art
+                ):
+                    if image_path.exists():
+                        image_path.unlink(missing_ok=True)
+                    return None
+                if not image_path.exists():
+                    return None
         unique[key] = image_path
         return image_path
 
