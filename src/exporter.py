@@ -92,6 +92,7 @@ class Exporter:
         foil_tone: ToneAdjustment | None = None,
         default_back: Path | None = None,
         merge_faces: bool = False,
+        soriano: bool = False,
     ) -> None:
         """Configure the exporter.
 
@@ -124,7 +125,9 @@ class Exporter:
         self.page_width_mm = page_width_mm
         self.page_height_mm = page_height_mm
         self.page_margin_mm = page_margin_mm
-        self.card_gap_mm = card_gap_mm
+        self.card_gap_mm = 5.0 if soriano else card_gap_mm
+        self.soriano = soriano
+        self.bleed_mm = 2.0 if soriano else BLEED_MM
         self.target_dpi = target_dpi
         self.foil_tone = foil_tone
         self.default_back = default_back
@@ -253,6 +256,9 @@ class Exporter:
         deck_dir = self.output_base / deck_name
         deck_dir.mkdir(parents=True, exist_ok=True)
 
+        if self.soriano:
+            return self._render_soriano(deck_dir, deck_name, resolved)
+
         pdf_paths: list[Path] = []
         for foil, prefix, tag in ((False, "", "PDF"), (True, "foil_", "Foil PDF")):
             group = [
@@ -292,6 +298,56 @@ class Exporter:
         if not pdf_paths:
             raise RuntimeError("No images available to build the PDF.")
         return pdf_paths
+
+    def _render_soriano(
+        self, deck_dir: Path, deck_name: str, resolved: list[ResolvedCard]
+    ) -> list[Path]:
+        """One interleaved duplex PDF per finish, with identical A4 cut grids."""
+        if any(r.card.sheet is not None for r in resolved):
+            raise ValueError("Soriano mode only supports card-sized entries.")
+        for item in resolved:
+            if item.front_path is None or not item.front_path.is_file():
+                raise ValueError(f"Missing front image for {item.card.name}; resolve it first.")
+            back = self._back_of(item)
+            if not item.card.front_only and (back is None or not back.is_file()):
+                raise ValueError(
+                    f"Missing back for {item.card.name}. Upload a common back or resolve its own back."
+                )
+
+        geo = self._page_geometry()
+        per_page = geo.cols * geo.rows
+        # The same trim grid on every page, even when the last sheet is partial.
+        cells = [(c, r) for r in range(geo.rows) for c in range(geo.cols)]
+        crop_marks = self._crop_mark_ops(geo, cells)
+        paths = []
+        for foil, prefix in ((False, ""), (True, "foil_")):
+            pairs = [
+                (item.front_path, self._back_of(item), item.card.quantity)
+                for item in resolved if item.card.foil == foil
+            ]
+            if not pairs:
+                continue
+            fronts, backs = self._expand_paired_slots(pairs)
+            writer = PdfWriter()
+            tone = self.foil_tone if foil else None
+            for start in range(0, len(fronts), per_page):
+                for is_back, slots in ((False, fronts), (True, backs)):
+                    ops = []
+                    for index, image in enumerate(slots[start:start + per_page]):
+                        if image is None:
+                            continue
+                        col, row = index % geo.cols, index // geo.cols
+                        if is_back:
+                            col = geo.cols - 1 - col
+                        ops.append(self._card_ops(writer, geo, image, col, row, tone))
+                    ops.append(crop_marks)
+                    writer.add_page(geo.page_w, geo.page_h, "\n".join(ops))
+            path = deck_dir / f"{prefix}soriano_{deck_name}.pdf"
+            writer.save(path)
+            paths.append(path)
+        if not paths:
+            raise RuntimeError("No images available to build the PDF.")
+        return paths
 
     def _back_of(self, item: ResolvedCard) -> Path | None:
         """Back image printed behind ``item``: its own, else ``default_back``.
@@ -610,7 +666,7 @@ class Exporter:
         # Bleed must never overrun the gutter (a white strip has to remain
         # between adjacent cards) nor the page margin (outer bleed stays on
         # the sheet).
-        bleed = _mm_to_pt(min(BLEED_MM, self.card_gap_mm / 2.0, self.page_margin_mm))
+        bleed = _mm_to_pt(min(self.bleed_mm, self.card_gap_mm / 2.0, self.page_margin_mm))
         # Center the grid block on the page so outer crop marks always sit
         # inside the sheet (never clipped at the page edge).
         block_w = cols * card_w + (cols - 1) * gap
