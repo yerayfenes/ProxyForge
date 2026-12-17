@@ -93,6 +93,7 @@ class Exporter:
         default_back: Path | None = None,
         merge_faces: bool = False,
         soriano: bool = False,
+        shared_images_dir: Path | None = None,
     ) -> None:
         """Configure the exporter.
 
@@ -127,6 +128,7 @@ class Exporter:
         self.page_margin_mm = page_margin_mm
         self.card_gap_mm = 5.0 if soriano else card_gap_mm
         self.soriano = soriano
+        self.shared_images_dir = shared_images_dir
         self.bleed_mm = 2.0 if soriano else BLEED_MM
         self.target_dpi = target_dpi
         self.foil_tone = foil_tone
@@ -197,7 +199,7 @@ class Exporter:
             One :class:`ResolvedCard` per (expanded) entry in deck order,
             including failed ones (``front_path is None``).
         """
-        images_dir = self.output_base / deck_name / "images"
+        images_dir = self.shared_images_dir or (self.output_base / deck_name / "images")
         images_dir.mkdir(parents=True, exist_ok=True)
         cards = self._expand_cards(cards)
         # Let each strategy batch its lookups (e.g. one MPC search per deck).
