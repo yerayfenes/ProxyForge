@@ -72,6 +72,13 @@ def test_http_smoke(tmp_path):
         result = json.loads(request("/api/import", {"text":"2 Bolt", "name":"Test", "tokens":False}))
         pid = result["projects"][0]["id"]
         assert not result["errors"]
+        assert result["projects"][0]["new_indexes"] == [0]
+        cached = json.loads(request("/api/import", {"text":"3 Bolt (m21) 1", "tokens":False}))
+        assert not cached["errors"]
+        assert cached["projects"][0]["new_indexes"] == []
+        assert cached["projects"][0]["reused_entries"] == 1
+        assert cached["projects"][0]["unique_missing_faces"] == 0
+        assert app.strategy.calls == ["Bolt"]
         assert json.loads(request("/api/projects/" + pid))["cards"] == 2
         assert request("/api/projects/" + pid + "/image/0/front").startswith(b"\xff\xd8")
         result = json.loads(request("/api/order", {"ids":[pid]}))
