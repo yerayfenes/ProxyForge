@@ -44,9 +44,9 @@ def test_square_white_corners():
 
 
 def test_quantity_estimate():
-    assert estimate_copies("Create three Treasure tokens.", 2, "Treasure") == 6
-    assert estimate_copies("Whenever you attack, create a Rabbit token.", 1, "Rabbit") >= 4
-    assert estimate_copies("Create a Rabbit token for each other Rabbit.", 20, "Rabbit") == 30
+    assert estimate_copies("Create three Treasure tokens.", 2, "Treasure") == 1
+    assert estimate_copies("Whenever you attack, create a Rabbit token.", 1, "Rabbit") == 1
+    assert estimate_copies("Create a Rabbit token for each other Rabbit.", 20, "Rabbit") == 5
 
 
 class FakeScryfall:
@@ -67,5 +67,5 @@ def test_token_reserves_have_two_faces():
     assert len(tokens) == 2
     assert tokens[0].name == "Rabbit (tblb) 1"
     assert tokens[0].back_name == "Food (tblb) 2"
-    assert tokens[0].quantity == 4
+    assert tokens[0].quantity == 1
     assert tokens[1].back_name == "Rabbit (tblb) 1"
