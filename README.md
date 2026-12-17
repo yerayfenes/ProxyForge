@@ -47,12 +47,24 @@ The test image installs dependencies at build time, not each execution. The test
 
 Token counts are heuristic estimates based on Scryfall related parts and the card rules, not a game simulation. Review variable copy effects and warnings. Moxfield may reject automated access; pasted text remains an alternative. The artwork picker uses remote preview URLs and some sources may throttle thumbnails.
 
+## Artwork editor
+
+- The browser follows the system light/dark preference automatically.
+- New imports search artwork variants by default; the import checkbox can disable this or turn off automatic highest-DPI selection. The latter may choose another printing of an ordinary card.
+- **Buscar todos desde cero** refreshes the current project's MPC Autofill and Scryfall catalogs without discarding existing images or manual selections. **Aplicar mayor DPI** upgrades ordinary cards where a downloaded image actually improves their measured resolution. Official double-faced pairs and tokens are not automatically switched to a potentially incompatible printing; choose their artwork explicitly.
+- **Faltantes** lists entries with missing required faces. Each face can be searched or supplied directly as PNG/JPEG/WebP. For physical double-faced cards, manual uploads require confirmation that the selected face belongs to the official printing. Choosing another official DFC printing changes both faces together.
+- Manual single-faced artwork changes are shared across projects with the same original card name, set and collector number (including paired token faces). Manual selections are not overwritten by automatic DPI optimization. Different original printings and genuine double-faced cards remain independent.
+- Existing projects are backed up and their shared single-face selections migrated at startup. When conflicting images already exist, the highest locally measured DPI wins on the initial migration; no remote image download is required for this step.
+
 ## Storage
 
 ```text
 input/images/           custom images and card backs
 output/projects/       persistent JSON per project
 output/images/         shared card-face cache
+output/art_catalog.json    cached discovered variants
+output/art_selection.json  global single-face artwork selections
+output/project-backups-v2/ original project metadata before migration
 output/mtg/pedido_*/   generated print orders
 ```
 
