@@ -93,8 +93,8 @@ def discover_tokens(cards, client=None):
         key = (card.get("set", "").lower(), str(card.get("collector_number", "")).lower())
         quantity = quantities.get(key, quantities.get((card.get("name", "").casefold(),), 1))
         text = " ".join([card.get("oracle_text") or ""] +
-                        [f.get("oracle_text") or "" for f in card.get("card_faces", [])])
-        linked = [p for p in card.get("all_parts", []) if p.get("component") == "token" or
+                        [f.get("oracle_text") or "" for f in (card.get("card_faces") or [])])
+        linked = [p for p in (card.get("all_parts") or []) if p.get("component") == "token" or
                   "emblem" in p.get("type_line", "").lower()]
         for part in linked:
             if part.get("id") and part["id"] != card.get("id"):
@@ -123,7 +123,7 @@ def discover_tokens(cards, client=None):
         if card.get("layout") == "double_faced_token":
             # Official two-face print: Scryfall guarantees the actual reverse.
             result.append(DeckCard(name=_reference(card), quantity=min(30, qty),
-                                   art=f"scryfall:{card['set']}:{card['collector_number']}"))
+                                   art=f"scryfall:{card['set']}:{card['collector_number']}", requires_back=True))
     for i, (card, qty) in enumerate(singles):
         other = singles[(i + 1) % len(singles)][0]
         result.append(DeckCard(name=_reference(card), quantity=qty,
