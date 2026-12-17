@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Magic · Soriano</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head>
+<body><header><div><h1>Magic · Soriano</h1><p>Proyectos de Magic y pedidos a doble cara.</p></div><span>A4 · 63 × 88 mm</span></header>
+<main><aside>
+<section><h2>Mis proyectos</h2><div id="projects"></div></section>
+<section><h2>Importar mazos</h2><label for="urls">Enlaces (uno por línea)</label><textarea id="urls" rows="4" placeholder="Archidekt o Moxfield"></textarea>
+<details><summary>Importar texto</summary><label>Nombre<input id="name" value="mazo"></label><label>Lista<textarea id="decktext" rows="5" placeholder="1 Sol Ring (cmm) 396"></textarea></label></details>
+<label class="check"><input type="checkbox" id="tokens" checked> Añadir fichas automáticamente</label><button id="import">Importar y guardar</button></section>
+<section><h2>Pedido conjunto</h2><div id="order"></div><p id="count"></p><button id="generate">Generar PDF</button><a id="download" hidden>Descargar PDF</a></section>
+</aside><article><p id="status" role="status" aria-live="polite"></p><div id="empty">Selecciona un proyecto o importa un mazo.</div>
+<div id="detail" hidden><div class="top"><div><h2 id="title"></h2><p id="stats"></p></div><button id="retry" class="secondary">Reintentar imágenes</button></div>
+<div class="settings"><label>Nombre del proyecto<input id="project-name"></label><button id="rename" class="secondary">Guardar nombre</button><label>Reverso común<select id="back"></select></label><label>Subir reverso<input id="upload" type="file" accept="image/*"></label></div>
+<div id="warnings"></div><nav><button id="deck-tab">Mazo</button><button id="token-tab">Fichas</button></nav>
+<div id="manual" hidden><form id="token-form"><label>Ficha<input id="token-name" required></label><label>Reverso (opcional)<input id="token-back"></label><label>Copias<input id="token-qty" type="number" min="1" max="999" value="1" required></label><button>Añadir ficha</button></form></div>
+<div id="cards" class="grid"></div></div></article></main>
+<dialog id="art-dialog"><div class="top"><h2>Elegir arte</h2><button id="close-art" class="secondary">Cerrar</button></div><form id="art-search"><input id="query" placeholder="Filtrar por edición, fuente o DPI"><button>Buscar</button></form><label>Imagen propia<input type="file" id="art-upload" accept="image/*"></label><div id="arts" class="grid"></div><button id="more" class="secondary" hidden>Mostrar más</button></dialog>
+<footer>2 mm de sangrado · 5 mm de separación · esquinas cuadradas · anversos impares y reversos pares. Color de origen: confirma CMYK con Soriano.</footer></body></html>
