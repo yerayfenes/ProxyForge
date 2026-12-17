@@ -319,8 +319,11 @@ class Soriano:
         prepared = {}
         if tasks:
             inputs = list(tasks.values())
-            results = self.exporter.resolve_images(pid, [self.lookup_card(c) for c in inputs],
-                                                   workers=self.workers)
+            lookups = [self.lookup_card(c) for c in inputs]
+            prefetch = getattr(self.strategy, "prefetch_soriano_metadata", None)
+            if prefetch:
+                prefetch(lookups)
+            results = self.exporter.resolve_images(pid, lookups, workers=self.workers)
             for k, card, result in zip(tasks, inputs, results):
                 prepared[k] = result.model_copy(update={"card": self.restore_reference(card, result.card)})
 
@@ -789,6 +792,101 @@ class Soriano:
             tmp.write_text(json.dumps(self.catalog, ensure_ascii=False), encoding="utf-8")
             tmp.replace(self.catalog_path)
         return [ArtOption.model_validate(a) for a in self.catalog[name]]
+
+    def scan_batch(self, p, indexes, fresh=False, best=False, reset=False):
+        """Fetch artwork catalogs for a group, then apply upgrades in one write.
+
+        The expensive metadata queries and image downloads overlap. Only the
+        main thread changes persistent catalogs, projects or the name bank.
+        """
+        if p.kind == "custom_tokens":
+            return {"scanned": 0, "errors": []}
+        indexes = list(dict.fromkeys(indexes))
+        if len(indexes) > 100:
+            raise ValueError("Máximo 100 referencias por lote.")
+        for i in indexes:
+            self.index(p, i)
+        start = time.monotonic()
+        names = {}
+        for i in indexes:
+            card = p.resolved[i].card
+            for name in (self.lookup_name(card), self.lookup_name(card, "back") if card.back_name else None):
+                if name and (fresh or name not in self.catalog):
+                    names.setdefault(card_name(name).casefold(), []).append(name)
+        errors = []
+        if names:
+            if reset:
+                resetter = getattr(self.strategy, "reset_art_search", None)
+                if resetter:
+                    resetter()
+            prefetch = getattr(self.strategy, "prefetch_art_catalog", None)
+            lookups = [refs[0] for refs in names.values()]
+            if prefetch:
+                prefetch(lookups)
+            def fetch(name):
+                try:
+                    options = self.strategy.list_art_options(name)
+                    return sorted(options, key=self.option_dpi, reverse=True), None
+                except Exception as exc:
+                    logging.exception("Artwork search failed for %s", name)
+                    return None, str(exc)
+            with ThreadPoolExecutor(max_workers=self.workers) as pool:
+                for refs, (options, error) in zip(names.values(), pool.map(fetch, lookups)):
+                    if error is not None:
+                        errors.append(f"{refs[0]}: {error}")
+                    else:
+                        data = [a.model_dump(mode="json") for a in options]
+                        for name in refs:
+                            self.catalog[name] = data
+            tmp = self.catalog_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.catalog, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(self.catalog_path)
+
+        # Batch the highest advertised-DPI candidate for each ordinary card.
+        # Compare actual pixels before publishing; manual choices remain locked.
+        candidates = {}
+        if best:
+            for i in indexes:
+                item = p.resolved[i]
+                card = item.card
+                k = name_key(card.name)
+                choice = self.selections.get(k, {})
+                if i >= p.token_start or card.requires_back or card.back_name or choice.get("manual") or (card.art or "").startswith("file:"):
+                    continue
+                dpi = (estimate_print_dpi(item.front_path) or 0) if self.valid(item.front_path) else 0
+                options = self.catalog.get(self.lookup_name(card), [])
+                if not options:
+                    continue
+                option = ArtOption.model_validate(options[0])
+                if self.option_dpi(option) <= dpi:
+                    continue
+                candidates.setdefault(k, (i, dpi, card.model_copy(update={"art": option.value})))
+
+        if candidates:
+            previous = self.managed_paths()
+            values = list(candidates.values())
+            lookups = [self.lookup_card(card) for _, _, card in values]
+            prefetch = getattr(self.strategy, "prefetch_soriano_metadata", None)
+            if prefetch:
+                prefetch(lookups)
+            results = self.exporter.resolve_images(p.id, lookups, workers=self.workers)
+            for (i, dpi, card), result in zip(values, results):
+                if result.card.requires_back or not self.valid(result.front_path):
+                    continue
+                if (estimate_print_dpi(result.front_path) or 0) <= dpi:
+                    continue
+                item = result.model_copy(update={"card": self.restore_reference(card, result.card)})
+                self.publish(item, False, manual=False, replace=True)
+            self.save_selections()
+            self.apply_selections(p)
+            self.store.save(p)
+            for other in self.store.list():
+                if other.id != p.id and self.apply_selections(other):
+                    self.store.save(other)
+            self.cleanup_bank(previous)
+        logging.info("Scanned %d references (%d catalog queries, %d upgrade candidates) in %.2fs",
+                     len(indexes), len(names), len(candidates), time.monotonic()-start)
+        return {"scanned": len(indexes), "errors": errors}
 
     def scan_card(self, p, i, fresh=False, best=False):
         if p.kind == "custom_tokens":
