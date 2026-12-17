@@ -173,6 +173,10 @@ def handler_for(app):
                         if data.get("confirm") is not True:
                             raise ValueError("Confirma el ajuste de cantidades.")
                         p = app.reduce_token_reserves(p)
+                    elif parts[3:] == ["token-list"]:
+                        if data.get("confirm") is not True:
+                            raise ValueError("Confirma el cambio de la lista de fichas.")
+                        p = app.replace_token_list(p, data["text"])
                     elif parts[3:] == ["tokens"]:
                         p = app.add_token(p, data["name"], data.get("back", ""), data["quantity"])
                     elif len(parts) == 5 and parts[3] == "cards":
