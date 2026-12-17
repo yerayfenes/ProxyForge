@@ -42,9 +42,13 @@ def test_second_import_skips_existing_art_even_with_highest_dpi_option(tmp_path)
     assert app.get(second.id).resolved[0].front_path == path
     assert app.get(first.id).resolved[0].card.quantity == 2
     assert app.get(second.id).resolved[0].card.quantity == 3
-    # Explicit project-wide DPI upgrades still work.
+    # Even bulk DPI requests must not replace an image. Only an explicit pick does.
     app.scan_batch(second, [0], best=True)
+    assert not any("Bolt" in name for name, art in strategy.downloads)
+    assert path.read_bytes() == original
+    app.change_card(second, 0, {"art": "mpc:highest"})
     assert any("Bolt" in name for name, art in strategy.downloads)
+    assert path.read_bytes() != original
 
 
 def test_all_cached_import_report_survives_restart(tmp_path):
