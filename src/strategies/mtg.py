@@ -183,6 +183,43 @@ class MTGStrategy(TCGStrategy):
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+    def soriano_faces(self, card: DeckCard) -> DeckCard | None:
+        """Verify the physical faces before a common reverse may be used.
+
+        For real double-faced cards, pin the same official Scryfall printing
+        for both faces. Never substitute an unrelated MPC back or a common
+        proxy back. Missing metadata fails closed in the Soriano exporter.
+        """
+        art = card.art
+        if _mpc_identifier(art) is not None or (art or "").startswith("file:"):
+            art = None
+        art = _effective_art(card.name, _scryfall_art(art))
+        data = self._resolve_card(card.name, art)
+        if data is None:
+            return None
+        faces = data.get("card_faces") or []
+        physical_double = data.get("layout") in (
+            "transform", "modal_dfc", "double_faced_token", "reversible_card"
+        ) or (len(faces) > 1 and bool(faces[1].get("image_uris")))
+        if physical_double:
+            edition = data.get("set")
+            number = data.get("collector_number")
+            if not edition or number is None:
+                return None
+            # The full oracle name and exact printing make the two downloads
+            # reproducible, including when a deck lists just the front name.
+            name = data.get("name") or card.name
+            return card.model_copy(update={
+                "name": f"{name} ({edition}) {number}",
+                "art": f"scryfall:{edition}:{number}",
+                "back_name": None, "back_art": None,
+                "front_only": False, "requires_back": True,
+            })
+        if card.requires_back:
+            # Previously verified DFC metadata cannot be silently downgraded.
+            return None
+        return card.model_copy(update={"front_only": False})
+
     def fetch_card_image(
         self,
         card_name: str,
