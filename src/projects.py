@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -15,6 +16,7 @@ from .models import ResolvedCard
 class Project(BaseModel):
     id: str = Field(default_factory=lambda: uuid4().hex, pattern=r"^[a-f0-9]{32}$")
     name: str
+    kind: Literal['deck', 'custom_tokens'] = 'deck'
     source_url: str = ""
     deck_text: str = ""
     resolved: list[ResolvedCard]
