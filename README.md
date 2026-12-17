@@ -56,6 +56,12 @@ Token counts are heuristic estimates based on Scryfall related parts and the car
 - Manual single-faced artwork changes are shared across projects with the same original card name, set and collector number (including paired token faces). Manual selections are not overwritten by automatic DPI optimization. Different original printings and genuine double-faced cards remain independent.
 - Existing projects are backed up and their shared single-face selections migrated at startup. When conflicting images already exist, the highest locally measured DPI wins on the initial migration; no remote image download is required for this step.
 
+### Recover a card with no matching artwork
+
+Open **Faltantes**, choose **Editar nombre de búsqueda**, and enter the actual card name (for example its English name, or a token name without its set annotation). **Usar nombre sin edición** strips the edition and collector number; **Restaurar original** clears the override. **Guardar y buscar** refreshes the available versions without replacing an already selected image. Select the correct artwork from the results, or upload it manually. **Reintentar faltantes** also uses saved search names.
+
+The original deck reference and quantity are preserved. Successful artwork selections synchronize across projects using the original reference, not the search alias. Paired tokens support independent lookup names; real double-faced cards still require both official faces. Existing projects default to the original name without a migration step.
+
 ## Storage
 
 ```text
