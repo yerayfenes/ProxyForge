@@ -11,6 +11,8 @@ class DeckCard(BaseModel):
 
     quantity: int = Field(gt=0, description="Number of copies of the card.")
     name: str = Field(min_length=1, description="Full card name.")
+    search_name: str | None = Field(default=None, description="Optional artwork lookup name; does not change the original deck reference.")
+    back_search_name: str | None = Field(default=None, description="Optional lookup name for an explicitly paired reverse.")
     foil: bool = Field(
         default=False,
         description="True when the decklist marks the card as foil/premium (e.g. a trailing '*F*').",
