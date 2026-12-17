@@ -197,6 +197,9 @@ class MTGStrategy(TCGStrategy):
         data = self._resolve_card(card.name, art)
         if data is None:
             return None
+        clean_name, expected_set, expected_number = _printing_target(card.name, art)
+        if not _names_match(data, clean_name):
+            return None
         faces = data.get("card_faces") or []
         physical_double = data.get("layout") in (
             "transform", "modal_dfc", "double_faced_token", "reversible_card"
@@ -205,6 +208,10 @@ class MTGStrategy(TCGStrategy):
             edition = data.get("set")
             number = data.get("collector_number")
             if not edition or number is None:
+                return None
+            if expected_set and edition.lower() != expected_set.lower():
+                return None
+            if expected_number and _collector_key(str(number)) != _collector_key(str(expected_number)):
                 return None
             # The full oracle name and exact printing make the two downloads
             # reproducible, including when a deck lists just the front name.
