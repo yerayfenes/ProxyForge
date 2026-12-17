@@ -40,7 +40,7 @@ class Soriano:
         self.output = root / "output"
         self.store = ProjectStore(self.output / "projects")
         self.images.mkdir(parents=True, exist_ok=True)
-        self.strategy = strategy if strategy is not None else MTGStrategy()
+        self.strategy = strategy if strategy is not None else MTGStrategy(min_request_interval=0.2)
         self.cache = self.output / "images"
         self.cache.mkdir(parents=True, exist_ok=True)
         self.downloads = self.cache / '.downloads'
@@ -808,11 +808,20 @@ class Soriano:
             self.index(p, i)
         start = time.monotonic()
         names = {}
+        # Gallery searches already ignore edition annotations, so reuse a
+        # discovered gallery from another printing instead of requesting it again.
+        known = {card_name(n).casefold(): data for n, data in self.catalog.items()}
+        copied = False
         for i in indexes:
             card = p.resolved[i].card
             for name in (self.lookup_name(card), self.lookup_name(card, "back") if card.back_name else None):
                 if name and (fresh or name not in self.catalog):
-                    names.setdefault(card_name(name).casefold(), []).append(name)
+                    k = card_name(name).casefold()
+                    if not fresh and k in known:
+                        self.catalog[name] = known[k]
+                        copied = True
+                    else:
+                        names.setdefault(k, []).append(name)
         errors = []
         if names:
             if reset:
@@ -838,6 +847,7 @@ class Soriano:
                         data = [a.model_dump(mode="json") for a in options]
                         for name in refs:
                             self.catalog[name] = data
+        if names or copied:
             tmp = self.catalog_path.with_suffix(".tmp")
             tmp.write_text(json.dumps(self.catalog, ensure_ascii=False), encoding="utf-8")
             tmp.replace(self.catalog_path)
