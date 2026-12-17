@@ -387,6 +387,16 @@ class MTGStrategy(TCGStrategy):
         if identifiers:
             self._mpc_cards(identifiers)
 
+    def reset_art_search(self):
+        """Forget failed/cached API lookups for an explicit new search."""
+        self._mpc_unreachable = False
+        self._mpc_search_cache.clear()
+        self._mpc_card_cache.clear()
+        self._card_cache.clear()
+        self._mpc_sources_cache = None
+        self._mpc_dfc_pairs = None
+        self._set_names = None
+
     def list_art_options(self, card_name: str) -> list[ArtOption]:
         """List every MPC Autofill art, then every Scryfall printing.
 
