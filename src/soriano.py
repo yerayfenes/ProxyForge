@@ -751,8 +751,13 @@ class Soriano:
     def order(self, ids):
         projects = [self.get(pid) for pid in dict.fromkeys(ids)]
         entries = combine_projects(projects)
-        signature = hashlib.sha256(json.dumps([p.model_dump(mode="json") for p in projects],
-                                              sort_keys=True).encode()).hexdigest()[:20]
+        # A named bank image may change without changing its path or art marker.
+        # Include the bytes in the job identity so an old PDF cannot be reused.
+        digest = hashlib.sha256(json.dumps([p.model_dump(mode="json") for p in projects],
+                                            sort_keys=True).encode())
+        for path in sorted({path for item in entries for path in (item.front_path, item.back_path) if path}):
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+        signature = digest.hexdigest()[:20]
         job = "pedido_" + signature
         return self.exporter.render_pdfs(job, entries)[0]
 
