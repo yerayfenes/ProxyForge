@@ -14,9 +14,10 @@ if __package__ in (None, ""):
 from src.app import (
     DEFAULT_OUTPUT_DIR, CUSTOM_IMAGE_TYPES, _Context, _art_dialog,
     _clean_deck_name, _get_exporter, _render_pdf_actions, _save_custom_image,
-    _thumbnail_of, _render_front_back, _close_art_dialog,
+    _thumbnail_of, _close_art_dialog,
 )
 from src.exporter import estimate_print_dpi
+from src.models import DeckCard
 from src.moxfield import import_deck_url
 from src.parser import parse_deck_text
 from src.strategies.local import LocalStrategy
@@ -62,6 +63,7 @@ def choose_back(folder: Path) -> Path:
     st.sidebar.image(_thumbnail_of(path), width=110)
     st.sidebar.caption("A4 · 63 × 88 mm · 2 mm de sangrado · 5 mm de separación · doble cara · calidad original")
     st.sidebar.caption("Las cartas y fichas con reverso propio lo conservan. Esquinas cuadradas en el PDF.")
+    st.sidebar.caption("Color de origen; confirma el perfil CMYK con Soriano antes de imprimir.")
     return path
 
 
@@ -107,7 +109,9 @@ def render_entries(indices, token=False):
                 item = resolved[index]
                 card = item.card
                 if item.front_path and item.back_path:
-                    _render_front_back(item, index + 1)
+                    front, reverse = st.columns(2)
+                    front.image(_thumbnail_of(item.front_path), caption="Anverso")
+                    reverse.image(_thumbnail_of(item.back_path), caption="Reverso")
                 elif item.front_path:
                     st.image(_thumbnail_of(item.front_path))
                 else:
@@ -189,6 +193,20 @@ def main():
         st.caption("Cantidades estimadas, no límites de juego. Cada copia estimada ocupa una carta física; "
                    "el reverso es otra ficha o su cara oficial. Pon 0 para excluir una ficha.")
         render_entries(list(range(token_start, len(resolved))), token=True)
+        with st.expander("Añadir una ficha manualmente"):
+            with st.form("add-token"):
+                token_name = st.text_input("Ficha (nombre y, si quieres, edición y número)")
+                token_back = st.text_input("Ficha del reverso (vacío = misma ficha)")
+                copies = st.number_input("Cantidad", min_value=1, max_value=999, value=1)
+                if st.form_submit_button("Añadir ficha") and token_name.strip():
+                    entry = DeckCard(name=token_name.strip(), quantity=int(copies),
+                                     back_name=token_back.strip() or token_name.strip())
+                    try:
+                        resolved.extend(_get_exporter(ctx).resolve_images(st.session_state.deck_name, [entry]))
+                        st.session_state.pdfs = []
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(str(exc))
     if st.button("Reintentar imágenes que faltan"):
         exporter = _get_exporter(ctx)
         for i, item in enumerate(resolved):
