@@ -1325,19 +1325,44 @@ class MTGStrategy(TCGStrategy):
             return None
 
     def _download_image(self, image_url: str, output_path: str) -> bool:
-        try:
-            resp = self._session.get(image_url, timeout=self.timeout, stream=True)
-        except requests.RequestException:
-            return False
-        if resp.status_code != 200:
-            return False
+        """Stream to a temporary file; a failed/partial transfer is never cached."""
         out = Path(output_path)
         out.parent.mkdir(parents=True, exist_ok=True)
-        with out.open("wb") as f:
-            for chunk in resp.iter_content(chunk_size=8192):
-                if chunk:
-                    f.write(chunk)
-        return out.exists() and out.stat().st_size > 0
+        tmp = out.with_suffix(out.suffix + ".part")
+        for attempt in range(2):
+            resp = None
+            try:
+                resp = self._session.get(image_url, timeout=self.timeout, stream=True)
+                if resp.status_code in (429, 503):
+                    delay = _parse_retry_after(resp.headers.get("Retry-After"), 2.0)
+                    # Don't hammer a throttled CDN or wait indefinitely.
+                    if attempt == 0 and delay <= 60:
+                        closer = getattr(resp, "close", None)
+                        if closer:
+                            closer()
+                        resp = None
+                        time.sleep(max(1, delay))
+                        continue
+                    return False
+                if resp.status_code != 200:
+                    return False
+                with tmp.open("wb") as file:
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        if chunk:
+                            file.write(chunk)
+                if tmp.stat().st_size <= 0:
+                    return False
+                tmp.replace(out)
+                return True
+            except (requests.RequestException, OSError):
+                if attempt == 0:
+                    time.sleep(0.5)
+            finally:
+                tmp.unlink(missing_ok=True)
+                closer = getattr(resp, "close", None)
+                if closer:
+                    closer()
+        return False
 
 
 # ----------------------------------------------------------------------
