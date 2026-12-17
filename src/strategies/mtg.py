@@ -268,6 +268,13 @@ class MTGStrategy(TCGStrategy):
                             canonical = f"{value['name']} ({edition}) {number}"
                             self._card_cache[(_normalize(canonical), f"{edition}:{number}")] = value
 
+    def has_exact_art(self, art):
+        identifier = _mpc_identifier(art)
+        if identifier is None:
+            return True
+        card = self._mpc_card(identifier)
+        return bool(card and self._mpc_image_url(card))
+
     def preferred_new_card(self, card, preference):
         """Choose a new single-face image without honoring imported art edition.
 
