@@ -1,0 +1,167 @@
+"""Local HTTP server. No framework, bundler, or JavaScript dependencies."""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import mimetypes
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from PIL import Image
+import io
+
+from .soriano import Soriano
+
+STATIC = Path(__file__).parent / "web"
+MAX_BODY = 40 * 1024 * 1024
+log = logging.getLogger(__name__)
+
+
+def handler_for(app):
+    class Handler(BaseHTTPRequestHandler):
+        def send_bytes(self, data, kind, status=200):
+            self.send_response(status)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def json(self, data, status=200):
+            self.send_bytes(json.dumps(data, ensure_ascii=False).encode(), "application/json; charset=utf-8", status)
+
+        def file(self, path, download=False):
+            if not path.is_file():
+                raise ValueError("Archivo no encontrado.")
+            kind = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(path.stat().st_size))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if download:
+                self.send_header("Content-Disposition", 'attachment; filename="pedido_soriano.pdf"')
+            self.end_headers()
+            with path.open("rb") as f:
+                while chunk := f.read(1024 * 1024):
+                    self.wfile.write(chunk)
+
+        def preview(self, path):
+            if not path or not path.is_file():
+                raise ValueError("Imagen no encontrada.")
+            with Image.open(path) as im:
+                im.thumbnail((380, 530))
+                buffer = io.BytesIO()
+                im.convert("RGB").save(buffer, "JPEG", quality=88)
+            self.send_bytes(buffer.getvalue(), "image/jpeg")
+
+        def do_GET(self):
+            try:
+                url = urlsplit(self.path)
+                parts = url.path.strip("/").split("/")
+                query = parse_qs(url.query)
+                if url.path in ("/", "/app.js", "/style.css"):
+                    self.file(STATIC / ("index.html" if url.path == "/" else parts[0]))
+                elif parts == ["api", "projects"]:
+                    self.json([app.summary(p) for p in app.store.list()])
+                elif parts == ["api", "backs"]:
+                    self.json(app.backs())
+                elif len(parts) == 3 and parts[:2] == ["api", "projects"]:
+                    self.json(app.detail(app.get(parts[2])))
+                elif len(parts) == 5 and parts[:2] == ["api", "projects"] and parts[3] == "arts":
+                    self.json(app.art_options(app.get(parts[2]), int(parts[4]),
+                                              query.get("q", [""])[0], query.get("offset", ["0"])[0]))
+                elif len(parts) == 6 and parts[:2] == ["api", "projects"] and parts[3] == "image":
+                    item = app.index(app.get(parts[2]), int(parts[4]))
+                    if parts[5] not in ("front", "back"):
+                        raise ValueError("Cara no válida.")
+                    self.preview(item.front_path if parts[5] == "front" else item.back_path)
+                elif len(parts) == 3 and parts[:2] == ["api", "pdf"]:
+                    self.file(app.order_path(parts[2]), download=True)
+                else:
+                    self.json({"error": "Ruta no encontrada."}, 404)
+            except (ValueError, OSError, IndexError, KeyError) as exc:
+                self.json({"error": str(exc)}, 400)
+            except Exception:
+                log.exception("GET failed")
+                self.json({"error": "Error interno. Consulta la terminal."}, 500)
+
+        def do_POST(self):
+            try:
+                # The local app accepts JSON only; cross-origin browser forms
+                # cannot mutate the project library.
+                if self.headers.get_content_type() != "application/json":
+                    raise ValueError("Se requiere JSON.")
+                origin = self.headers.get("Origin")
+                if origin and urlsplit(origin).netloc != self.headers.get("Host"):
+                    self.json({"error": "Origen no autorizado."}, 403)
+                    return
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 0 < size <= MAX_BODY:
+                    raise ValueError("Solicitud vacía o demasiado grande.")
+                data = json.loads(self.rfile.read(size))
+                if not isinstance(data, dict):
+                    raise ValueError("Solicitud no válida.")
+                parts = urlsplit(self.path).path.strip("/").split("/")
+                if parts == ["api", "import"]:
+                    results, errors = [], []
+                    urls = data.get("urls", [])
+                    for url in dict.fromkeys(urls):
+                        try:
+                            results.append(app.summary(app.add(url=url, tokens=data.get("tokens", True))))
+                        except Exception as exc:
+                            errors.append(f"{url}: {exc}")
+                    if data.get("text", "").strip():
+                        try:
+                            results.append(app.summary(app.add(text=data["text"], name=data.get("name", "mazo"),
+                                                               tokens=data.get("tokens", True))))
+                        except Exception as exc:
+                            errors.append(str(exc))
+                    self.json({"projects": results, "errors": errors})
+                elif parts == ["api", "order"]:
+                    path = app.order(data["ids"])
+                    self.json({"url": "/api/pdf/" + path.parent.name})
+                elif len(parts) >= 3 and parts[:2] == ["api", "projects"]:
+                    p = app.get(parts[2])
+                    if len(parts) == 3:
+                        p = app.change(p, data)
+                    elif parts[3:] == ["retry"]:
+                        p = app.retry(p)
+                    elif parts[3:] == ["tokens"]:
+                        p = app.add_token(p, data["name"], data.get("back", ""), data["quantity"])
+                    elif len(parts) == 5 and parts[3] == "cards":
+                        p = app.change_card(p, int(parts[4]), data)
+                    else:
+                        self.json({"error": "Ruta no encontrada."}, 404)
+                        return
+                    self.json(app.detail(p))
+                else:
+                    self.json({"error": "Ruta no encontrada."}, 404)
+            except (ValueError, OSError, KeyError, TypeError) as exc:
+                self.json({"error": str(exc)}, 400)
+            except Exception:
+                log.exception("POST failed")
+                self.json({"error": "Error interno. Consulta la terminal."}, 500)
+    return Handler
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Magic · Soriano")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8501)
+    parser.add_argument("--root", type=Path, default=Path("."))
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO)
+    app = Soriano(args.root)
+    # Sequential access avoids races in the artwork cache and project writes.
+    with HTTPServer((args.host, args.port), handler_for(app)) as server:
+        print(f"Magic · Soriano: http://localhost:{args.port}", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    main()
