@@ -35,7 +35,7 @@ function drawProjects() {
   $("projects").replaceChildren();
   $("order").replaceChildren();
   for (const p of projects) {
-    const b = el("button", p.name, "project" + (current?.id===p.id ? " active" : ""));
+    const b = el("button", (p.kind==="custom_tokens"?"◆ ":"")+p.name, "project" + (current?.id===p.id ? " active" : ""));
     b.onclick = () => run(() => openProject(p.id), "Abriendo proyecto…");
     $("projects").append(b);
     const label = el("label", undefined, "check");
@@ -49,7 +49,7 @@ function drawProjects() {
 function counts() {
   const chosen=projects.filter(p=>selected.has(p.id));
   const n=chosen.reduce((a,p)=>a+p.cards+p.tokens,0);
-  $("count").textContent=chosen.length+" mazos · "+n+" cartas y fichas · "+Math.ceil(n/9)+" hojas A4";
+  $("count").textContent=chosen.length+" proyectos · "+n+" cartas y fichas · "+Math.ceil(n/9)+" hojas A4";
 }
 async function refresh() {
   projects = await api("/api/projects");
@@ -57,14 +57,16 @@ async function refresh() {
   drawProjects();
 }
 async function openProject(id) {
-  current=await api("/api/projects/"+id); showTokens=false; missingOnly=false; $("card-filter").value=""; $("quality-filter").value="all";
+  current=await api("/api/projects/"+id); showTokens=current.kind==="custom_tokens"; missingOnly=false; $("card-filter").value=""; $("quality-filter").value="all";
   await drawDetail(); drawProjects();
 }
 async function drawDetail() {
   if(!current) return;
   $("empty").hidden=true; $("detail").hidden=false;
   $("title").textContent=current.name; $("project-name").value=current.name;
-  $("stats").textContent=current.cards+" cartas · "+current.tokens+" fichas";
+  const custom=current.kind==="custom_tokens";
+  $("stats").textContent=custom?current.tokens+" tokens personalizados":current.cards+" cartas · "+current.tokens+" fichas";
+  $("custom-panel").hidden=!custom;$("deck-art-toolbar").hidden=custom;$("deck-tab").hidden=custom;$("retry").hidden=custom;
   $("warnings").replaceChildren(...current.warnings.map(x=>el("p",x,"warning")));
   const backs=await api("/api/backs");
   $("back").replaceChildren();
@@ -79,7 +81,9 @@ function drawCards() {
   $("deck-tab").classList.toggle("active",!showTokens&&!missingOnly);
   $("token-tab").classList.toggle("active",showTokens&&!missingOnly);
   $("missing-tab").classList.toggle("active",missingOnly);
-  $("manual").hidden=!showTokens||missingOnly;
+  const custom=current.kind==="custom_tokens";
+  $("manual").hidden=custom||!showTokens||missingOnly;
+  $("quality-filter").options[2].disabled=custom;
   const active=current.entries.filter(c=>!c.excluded);
   const missing=active.filter(isMissing).length;
   $("missing-tab").textContent="Faltantes ("+missing+")";
@@ -102,14 +106,14 @@ function drawCards() {
     if(!c.front) box.append(el("small","Falta anverso","error"));
     if((c.requires_back||c.back_name)&&!c.back) box.append(el("small","Falta reverso","error"));
     if(c.dpi) box.append(el("span",c.dpi+" DPI","dpi "+(c.dpi>=600?"good":"low")));
-    box.append(el("small",c.versions===null?"Versiones sin consultar":c.versions+" versiones encontradas"));
+    if(!custom)box.append(el("small",c.versions===null?"Versiones sin consultar":c.versions+" versiones encontradas"));
     if(c.back_name) box.append(el("small","Reverso: "+c.back_name));
     const label=el("label","Copias");const input=el("input");input.type="number";input.min=c.token?"0":"1";input.max="999";input.value=c.excluded?0:c.quantity;
     input.onchange=()=>run(()=>changeCard(c.index,{quantity:Number(input.value)}),"Guardando cantidad…");
     label.append(input);box.append(label);
-    const b=el("button",c.requires_back?"Revisar caras oficiales":"Elegir arte","secondary");b.onclick=()=>run(()=>openArts(c.index,"front"),"Buscando artes…");box.append(b);
-    if(c.requires_back||c.back_name){const back=el("button","Revisar reverso","secondary");back.onclick=()=>run(()=>openArts(c.index,"back"),"Buscando reverso…");box.append(back);}
-    if(isMissing(c)){const edit=el("button","Editar nombre de búsqueda","secondary");edit.onclick=()=>run(()=>openArts(c.index,(!c.front||c.requires_back)?"front":"back",false),"Abriendo búsqueda…");box.append(edit);const manual=el("button","Subir imagen faltante");manual.onclick=()=>run(()=>openArts(c.index,c.front?"back":"front",false),"Abriendo carta…");box.append(manual);}
+    const b=el("button",custom?"Cambiar anverso":c.requires_back?"Revisar caras oficiales":"Elegir arte","secondary");b.onclick=()=>run(()=>openArts(c.index,"front"),"Buscando artes…");box.append(b);
+    if(custom||c.requires_back||c.back_name){const back=el("button",custom?"Cambiar reverso":"Revisar reverso","secondary");back.onclick=()=>run(()=>openArts(c.index,"back"),"Buscando reverso…");box.append(back);}
+    if(!custom&&isMissing(c)){const edit=el("button","Editar nombre de búsqueda","secondary");edit.onclick=()=>run(()=>openArts(c.index,(!c.front||c.requires_back)?"front":"back",false),"Abriendo búsqueda…");box.append(edit);const manual=el("button","Subir imagen faltante");manual.onclick=()=>run(()=>openArts(c.index,c.front?"back":"front",false),"Abriendo carta…");box.append(manual);}
     $("cards").append(box);
   }
 }
@@ -131,13 +135,16 @@ async function openArts(i,face="front",search=true){
   $("official-confirm-wrap").hidden=!c.requires_back;
   $("original-reference").textContent="Referencia original: "+(face==="back"?(c.back_name||c.name):c.name);
   $("lookup-name").value=face==="back"?(c.back_search_name||c.back_name||c.name):(c.search_name||c.name);
-  const locked=c.requires_back&&face==="back";
+  const custom=current.kind==="custom_tokens";
+  const locked=custom||(c.requires_back&&face==="back");
+  $("custom-edit-back").hidden=!(custom&&face==="back");
   $("lookup-editor").hidden=locked;
   $("art-refresh").hidden=locked;
   $("art-best").hidden=locked;
   $("art-search").hidden=locked;
   $("arts").replaceChildren();$("more").hidden=true;
   $("art-status").textContent=c.requires_back?"Conserva las dos caras oficiales de la misma edición. Si falta una, puedes subirla manualmente.": "Puedes buscar versiones o subir una imagen propia.";
+  if(custom)$("art-status").textContent="Sube una imagen propia. No se consultarán servicios externos.";
   $("art-dialog").showModal();
   if(search&&!locked)await arts(false);
 }
@@ -182,6 +189,30 @@ async function scanProjects(ids,fresh,best){
     if(current){current=await api("/api/projects/"+current.id);await drawDetail();}
   }
 }
+$("new-custom").onclick=()=>{$("new-custom-name").value="";$("new-custom-dialog").showModal();$("new-custom-name").focus();};
+$("close-custom").onclick=()=>$("new-custom-dialog").close();
+$("new-custom-form").onsubmit=e=>{e.preventDefault();run(async()=>{
+  const p=await api("/api/custom-project",{name:$("new-custom-name").value});
+  selected.add(p.id);invalidate();await refresh();await openProject(p.id);$("new-custom-dialog").close();
+},"Creando proyecto de tokens…");};
+function previewCustom(input,id){
+  const img=$(id);if(img.dataset.url)URL.revokeObjectURL(img.dataset.url);
+  const f=input.files[0];img.hidden=!f;
+  if(f){img.dataset.url=URL.createObjectURL(f);img.src=img.dataset.url;}
+  else{img.removeAttribute("src");delete img.dataset.url;}
+}
+$("custom-front").onchange=()=>{previewCustom($("custom-front"),"custom-front-preview");if(!$("custom-name").value&&$("custom-front").files[0])$("custom-name").value=$("custom-front").files[0].name.replace(/\.[^.]+$/,"");};
+$("custom-back").onchange=()=>previewCustom($("custom-back"),"custom-back-preview");
+function backMode(){const custom=$("custom-back-mode").value==="custom";$("custom-back-fields").hidden=!custom;$("custom-back").required=custom;}
+$("custom-back-mode").onchange=backMode;
+$("custom-token-form").onsubmit=e=>{e.preventDefault();run(async()=>{
+  const front=$("custom-front").files[0],mode=$("custom-back-mode").value,back=$("custom-back").files[0];
+  if(!front||mode==="custom"&&!back)throw new Error("Selecciona las imágenes necesarias.");
+  await update("/custom-tokens",{name:$("custom-name").value,quantity:Number($("custom-qty").value),back_mode:mode,front:await encodeFile(front),back:mode==="custom"?await encodeFile(back):null});
+  $("custom-token-form").reset();backMode();previewCustom($("custom-front"),"custom-front-preview");previewCustom($("custom-back"),"custom-back-preview");
+},"Guardando token personalizado…");};
+$("custom-same-back").onclick=()=>run(async()=>{await changeCard(artIndex,{back_mode:"same"});$("art-dialog").close();},"Guardando reverso…");
+$("custom-common-back").onclick=()=>run(async()=>{await changeCard(artIndex,{back_mode:"common"});$("art-dialog").close();},"Guardando reverso…");
 $("import").onclick=()=>run(async()=>{
   const urls=$("urls").value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean);
   const r=await api("/api/import",{urls,text:$("decktext").value,name:$("name").value,tokens:$("tokens").checked});
