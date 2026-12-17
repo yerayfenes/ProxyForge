@@ -62,6 +62,10 @@ Open **Faltantes**, choose **Editar nombre de búsqueda**, and enter the actual 
 
 The original deck reference and quantity are preserved. Successful artwork selections synchronize across projects using the original reference, not the search alias. Paired tokens support independent lookup names; real double-faced cards still require both official faces. Existing projects default to the original name without a migration step.
 
+## Custom token projects
+
+In **Mis proyectos**, select **Proyecto de tokens custom**, give it a name, and upload an image for each token. Choose its quantity and whether the reverse uses the same image, another uploaded token image, or the project's common back. Preview both faces before saving. Change quantities or replace either face later; zero copies excludes an entry from printing. Custom projects are local-only and never search remote art or overwrite ordinary deck artwork selections. Select them alongside decks in **Pedido conjunto**, or print them independently.
+
 ## Storage
 
 ```text
