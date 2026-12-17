@@ -1622,6 +1622,7 @@ def _card_names(card: dict[str, Any]) -> set[str]:
         for key in ("name", "flavor_name"):
             value = source.get(key)
             if isinstance(value, str):
+                names.add(_normalize(value))
                 names.update(_normalize(part) for part in value.split("//"))
     names.discard("")
     return names
