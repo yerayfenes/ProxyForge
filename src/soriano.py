@@ -18,7 +18,7 @@ from .moxfield import import_deck_url
 from .parser import parse_deck_text
 from .projects import Project, ProjectStore, combine_projects
 from .strategies.local import LocalStrategy
-from .strategies.mtg import MTGStrategy
+from .strategies.mtg import MTGStrategy, _parse_card_reference, _collector_key
 from .tokens import discover_tokens
 
 
@@ -54,7 +54,106 @@ class Soriano:
             self.catalog = json.loads(self.catalog_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             self.catalog = {}
+        self.selection_path = self.output / "art_selection.json"
+        try:
+            self.selections = json.loads(self.selection_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            self.selections = {}
+        self.backup_legacy_projects()
         self.migrate_images()
+        self.migrate_selections()
+
+    def backup_legacy_projects(self):
+        if self.selection_path.is_file():
+            return
+        backup = self.output / "project-backups-v2"
+        backup.mkdir(parents=True, exist_ok=True)
+        for path in self.store.folder.glob("*.json"):
+            target = backup / path.name
+            if not target.is_file():
+                shutil.copyfile(path, target)
+
+    @staticmethod
+    def art_key(name):
+        clean, edition, number = _parse_card_reference(name)
+        return "|".join((" ".join(clean.casefold().split()), edition or "",
+                         _collector_key(number) if number else ""))
+
+    def face_refs(self, item):
+        if item.card.requires_back:
+            return []
+        refs = [("front_path", "art", item.card.name)]
+        if item.card.back_name:
+            refs.append(("back_path", "back_art", item.card.back_name))
+        return refs
+
+    def save_selections(self):
+        tmp = self.selection_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.selections, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(self.selection_path)
+
+    def apply_selections(self, p):
+        changed = False
+        for i, item in enumerate(p.resolved):
+            paths, arts = {}, {}
+            for path_field, art_field, name in self.face_refs(item):
+                choice = self.selections.get(self.art_key(name))
+                if not choice:
+                    continue
+                path = Path(choice["path"])
+                if not path.is_file():
+                    continue
+                if getattr(item, path_field) != path or getattr(item.card, art_field) != choice["art"]:
+                    paths[path_field] = path
+                    arts[art_field] = choice["art"]
+            if paths:
+                p.resolved[i] = item.model_copy(update={
+                    **paths, "card": item.card.model_copy(update=arts)
+                })
+                changed = True
+        return changed
+
+    def migrate_selections(self):
+        projects = self.store.list()
+        # Existing selections (especially manual choices) are never replaced
+        # on restart. Initial conflicts choose the best locally measured DPI.
+        initial = not self.selection_path.is_file()
+        if initial:
+            for p in projects:
+                for item in p.resolved:
+                    for path_field, art_field, name in self.face_refs(item):
+                        path = getattr(item, path_field)
+                        if not path or not path.is_file():
+                            continue
+                        key = self.art_key(name)
+                        dpi = estimate_print_dpi(path) or 0
+                        old = self.selections.get(key)
+                        if not old or dpi > old.get("dpi", 0):
+                            self.selections[key] = {"art": getattr(item.card, art_field),
+                                                    "path": str(path), "dpi": dpi, "manual": False}
+            self.save_selections()
+        for p in projects:
+            if self.apply_selections(p):
+                self.store.save(p)
+
+    def sync_selection(self, p, item, face, manual=True):
+        if item.card.requires_back:
+            self.store.save(p)
+            return
+        name = item.card.name if face == "front" else item.card.back_name
+        path = item.front_path if face == "front" else item.back_path
+        art = item.card.art if face == "front" else item.card.back_art
+        if not name or not path or not path.is_file():
+            return
+        self.selections[self.art_key(name)] = {
+            "art": art, "path": str(path), "dpi": estimate_print_dpi(path) or 0, "manual": manual
+        }
+        self.save_selections()
+        self.apply_selections(p)
+        self.store.save(p)
+        for other in self.store.list():
+            if other.id != p.id and self.apply_selections(other):
+                self.store.save(other)
 
     def migrate_images(self):
         """Copy old project images to the shared cache without network calls.
@@ -136,6 +235,7 @@ class Soriano:
         p = Project(id=pid, name=name.strip() or "mazo", source_url=url, deck_text=text,
                     resolved=resolved, token_start=count, token_warnings=warnings,
                     common_back=self.default)
+        self.apply_selections(p)
         self.store.save(p)
         return p
 
@@ -221,9 +321,7 @@ class Soriano:
                     card = card.model_copy(update={"back_art": marker})
                 item = item.model_copy(update={"card": card, "back_path": target})
         elif "art" in data:
-            if card.requires_back:
-                raise ValueError("Las dos caras oficiales deben conservar su impresión.")
-            art = ("file:" + self.save_image(data["image"])) if "image" in data else data["art"]
+            art = data["art"]
             if art is not None and not isinstance(art, str):
                 raise ValueError("Arte no válido.")
             # Arbitrary local path markers must never be accepted from the web.
@@ -232,10 +330,17 @@ class Soriano:
             face = data.get("face", "front")
             if face not in ("front", "back") or (face == "back" and not card.back_name):
                 raise ValueError("Cara no válida.")
+            if card.requires_back and (face != "front" or not art or not art.startswith("scryfall:")):
+                raise ValueError("Selecciona una impresión oficial con sus dos caras.")
             candidate = card.model_copy(update={"back_art" if face == "back" else "art": art})
             updated = self.exporter.resolve_images(p.id, [candidate])[0]
             if (face == "front" and updated.front_path is None) or (face == "back" and updated.back_path is None):
                 raise ValueError("No se pudo descargar ese arte; se mantiene el anterior.")
+            if card.requires_back and (not updated.card.requires_back or not updated.back_path):
+                raise ValueError("No se pudieron descargar las dos caras oficiales.")
+            path = updated.front_path if face == "front" else updated.back_path
+            if "minimum_dpi" in data and (estimate_print_dpi(path) or 0) <= data["minimum_dpi"]:
+                raise ValueError("La imagen descargada no mejora la resolución actual.")
             # Keep any already-downloaded opposite face when resolving this one fails.
             if face == "front" and updated.back_path is None and not updated.card.requires_back:
                 updated = updated.model_copy(update={"back_path": item.back_path})
@@ -246,6 +351,8 @@ class Soriano:
             item = item.model_copy(update={"card": card})
         p.resolved[i] = item
         self.store.save(p)
+        if "art" in data or "image" in data:
+            self.sync_selection(p, item, data.get("face", "front"), manual=not data.get("automatic", False))
         return p
 
     def retry(self, p):
@@ -295,13 +402,14 @@ class Soriano:
         # Discover both faces of paired ordinary tokens, too.
         if card.back_name and not card.requires_back:
             self.lookup_arts(card.back_name, fresh)
-        if best and not card.requires_back and not (card.art or "").startswith("file:"):
+        choice = self.selections.get(self.art_key(card.name), {})
+        if best and i < p.token_start and not card.requires_back and not choice.get("manual") and not (card.art or "").startswith("file:"):
             current_dpi = estimate_print_dpi(item.front_path) if item.front_path and item.front_path.is_file() else 0
             for option in options:
                 if item.front_path and item.front_path.is_file() and self.option_dpi(option) <= (current_dpi or 0):
                     break
                 try:
-                    candidate = self.change_card(p, i, {"art": option.value})
+                    candidate = self.change_card(p, i, {"art": option.value, "minimum_dpi": current_dpi or 0, "automatic": True})
                     new = candidate.resolved[i]
                     if not new.front_path:
                         continue
@@ -314,7 +422,7 @@ class Soriano:
         card = self.index(p, i).card
         if face not in ("front", "back"):
             raise ValueError("Cara no válida.")
-        if card.requires_back:
+        if card.requires_back and face == "back":
             return {"total": 0, "options": []}
         name = card.back_name if face == "back" else card.name
         if not name:
@@ -322,6 +430,9 @@ class Soriano:
         words = query.casefold().split()
         options = [a for a in self.lookup_arts(name, fresh)
                    if all(w in (a.label + " " + a.keywords).casefold() for w in words)]
+        if card.requires_back:
+            options = [a.model_copy(update={"value": "scryfall:" + a.value}) for a in options
+                       if not a.value.startswith(("mpc:", "file:", "scryfall:"))]
         offset = max(0, int(offset))
         return {"total": len(options), "options": [
             dict(a.model_dump(mode="json"), dpi=self.option_dpi(a)) for a in options[offset:offset+48]]}
