@@ -49,7 +49,7 @@ def test_migration_reuses_existing_files(tmp_path):
     app = Soriano(tmp_path, strategy)
     restored = app.get(p.id)
     assert restored.resolved[0].front_path.parent == app.cache
-    assert front.is_file()
+    assert not front.is_file()
     new = app.add(text="1 Bolt", name="New", tokens=False)
     assert new.resolved[0].front_path == restored.resolved[0].front_path
     assert strategy.calls == []
