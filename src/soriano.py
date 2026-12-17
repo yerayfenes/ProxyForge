@@ -650,34 +650,25 @@ class Soriano:
                     p.resolved[i] = item.model_copy(update=updates)
             self.store.save(p)
             return p
-        recovered = []
+        previous = self.managed_paths()
         for i, item in enumerate(p.resolved):
-            if (not item.front_path or not item.front_path.is_file()
-                or ((item.card.requires_back or item.card.back_name)
-                    and (not item.back_path or not item.back_path.is_file()))):
+            if (not self.valid(item.front_path) or
+                ((item.card.requires_back or item.card.back_name) and not self.valid(item.back_path))):
                 card = item.card
-                # If the alias was edited to recover a missing face, search it
-                # without a stale printing marker from the original import.
                 edits = {}
-                if card.search_name and (not item.front_path or not item.front_path.is_file()) and not card.requires_back:
+                if card.search_name and not self.valid(item.front_path) and not card.requires_back:
                     edits["art"] = None
-                if card.back_search_name and (not item.back_path or not item.back_path.is_file()):
+                if card.back_search_name and not self.valid(item.back_path):
                     edits["back_art"] = None
-                updated = self.resolve_entry(p.id, card.model_copy(update=edits))
-                if updated.card.requires_back and (not card.requires_back or card.art != updated.card.art):
-                    p.resolved[i] = updated
-                    continue
-                p.resolved[i] = updated.model_copy(update={
-                    "front_path": item.front_path if item.front_path and item.front_path.is_file() else updated.front_path,
-                    "back_path": item.back_path if item.back_path and item.back_path.is_file() else updated.back_path,
-                })
-                if card.search_name and (not item.front_path or not item.front_path.is_file()) and updated.front_path:
-                    recovered.append((i, "front"))
-                if card.back_search_name and (not item.back_path or not item.back_path.is_file()) and updated.back_path:
-                    recovered.append((i, "back"))
+                p.resolved[i] = self.resolve_with_bank(p.id, item.model_copy(update={
+                    "card": card.model_copy(update=edits)}), i >= p.token_start)
+        self.apply_selections(p)
         self.store.save(p)
-        for i, face in recovered:
-            self.sync_selection(p, p.resolved[i], face)
+        self.save_selections()
+        for other in self.store.list():
+            if other.id != p.id and self.apply_selections(other):
+                self.store.save(other)
+        self.cleanup_bank(previous)
         return p
 
     def add_token(self, p, name, back, quantity):
