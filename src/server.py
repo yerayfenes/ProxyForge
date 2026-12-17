@@ -122,13 +122,17 @@ def handler_for(app):
                     urls = data.get("urls", [])
                     for url in dict.fromkeys(urls):
                         try:
-                            results.append(app.summary(app.add(url=url, tokens=data.get("tokens", True))))
+                            report = {}
+                            project = app.add(url=url, tokens=data.get("tokens", True), report=report)
+                            results.append(dict(app.summary(project), **report))
                         except Exception as exc:
                             errors.append(f"{url}: {exc}")
                     if data.get("text", "").strip():
                         try:
-                            results.append(app.summary(app.add(text=data["text"], name=data.get("name", "mazo"),
-                                                               tokens=data.get("tokens", True))))
+                            report = {}
+                            project = app.add(text=data["text"], name=data.get("name", "mazo"),
+                                              tokens=data.get("tokens", True), report=report)
+                            results.append(dict(app.summary(project), **report))
                         except Exception as exc:
                             errors.append(str(exc))
                     self.json({"projects": results, "errors": errors})
