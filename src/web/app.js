@@ -293,7 +293,7 @@ $("confirm-style").onclick=()=>run(async()=>{
     const p=await api("/api/projects/"+id);
     const entries=p.entries.filter(c=>{
       if(c.token||c.excluded||c.requires_back||c.back_name||!c.front||(c.art||"").startsWith("file:"))return false;
-      const key=c.name.normalize("NFC").replace(/\s*\([^)]+\)(?:\s+\S+)?\s*$/,"").trim().replace(/\s+/g," ").toLocaleLowerCase();
+      const key=c.bank_key;
       if(seen.has(key))return false;
       seen.add(key);return true;
     });
