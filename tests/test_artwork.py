@@ -84,3 +84,64 @@ def test_initial_migration_keeps_highest_dpi_and_backup(tmp_path):
     assert projects[0].resolved[0].card.art == "mpc:art00001"
     assert len(list((tmp_path / "output" / "project-backups-v2").glob("*.json"))) == 2
     assert app.strategy.calls == []
+
+
+class AliasStrategy(ArtStrategy):
+    def __init__(self):
+        super().__init__()
+        self.known = {"Lightning Bolt", "Food"}
+        self.lookup_names = []
+
+    def list_art_options(self, name):
+        self.lookup_names.append(name)
+        return super().list_art_options(name) if name in self.known else []
+
+
+def test_search_alias_discovers_and_downloads_preserving_reference(tmp_path):
+    strategy = AliasStrategy()
+    app = Soriano(tmp_path, strategy)
+    original = "Bolt (m21) 1"
+    a = app.add(text=f"2 {original}", tokens=False)
+    b = app.add(text=f"3 {original}", tokens=False)
+    assert app.art_options(a, 0)["total"] == 0
+    a = app.change_card(a, 0, {"search_name": "Lightning Bolt"})
+    assert app.detail(a)["entries"][0]["search_name"] == "Lightning Bolt"
+    assert app.art_options(a, 0, fresh=True)["total"] == 2
+    assert strategy.lookup_names[-1] == "Lightning Bolt"
+    a = app.change_card(a, 0, {"art": "mpc:abcdefgh"})
+    b = app.get(b.id)
+    assert a.resolved[0].card.name == original
+    assert a.resolved[0].card.quantity == 2
+    assert b.resolved[0].card.name == original
+    assert b.resolved[0].card.quantity == 3
+    assert b.resolved[0].front_path == a.resolved[0].front_path
+    assert b.resolved[0].card.search_name == "Lightning Bolt"
+    reopened = Soriano(tmp_path, AliasStrategy())
+    assert reopened.get(a.id).resolved[0].card.search_name == "Lightning Bolt"
+    a = reopened.change_card(reopened.get(a.id), 0, {"search_name": None})
+    assert a.resolved[0].card.search_name is None
+    assert a.resolved[0].front_path.is_file()
+
+
+def test_retry_with_alias_preserves_original_and_repairs_reverse(tmp_path):
+    app = Soriano(tmp_path, AliasStrategy())
+    p = app.add(text="1 Bolt / Unknown food", tokens=False)
+    p = app.change_card(p, 0, {"search_name": "Lightning Bolt", "back_search_name": "Food"})
+    p = app.retry(p)
+    item = p.resolved[0]
+    assert item.front_path.is_file() and item.back_path.is_file()
+    assert item.card.name == "Bolt"
+    assert item.card.back_name == "Unknown food"
+    assert app.art_options(p, 0, face="back")["total"] == 2
+
+
+def test_alias_validation_and_legacy_default(tmp_path):
+    import pytest
+    app = Soriano(tmp_path, AliasStrategy())
+    p = app.add(text="1 Bolt", tokens=False)
+    assert p.resolved[0].card.search_name is None
+    assert app.detail(p)["entries"][0]["clean_name"] == "Bolt"
+    with pytest.raises(ValueError):
+        app.change_card(p, 0, {"search_name": "bad\nname"})
+    with pytest.raises(ValueError):
+        app.change_card(p, 0, {"back_search_name": "Food"})
