@@ -52,6 +52,8 @@ function counts() {
   $("count").textContent=chosen.length+" proyectos · "+n+" cartas y fichas · "+Math.ceil(n/9)+" hojas A4";
 }
 async function refresh() {
+  const style=await api("/api/art-style");
+  $("preferred-style").textContent="Estilo preferido: "+(style.source?style.source+" · ":"")+(style.frame==="full-art"?"Full art":"Marco clásico");
   projects = await api("/api/projects");
   selected = new Set([...selected].filter(id=>projects.some(p=>p.id===id)));
   drawProjects();
@@ -158,12 +160,15 @@ async function arts(append,fresh=false){
   $("art-status").textContent="Consultando MPC Autofill y Scryfall…";
   const r=await api("/api/projects/"+current.id+"/arts/"+artIndex+"?q="+encodeURIComponent($("query").value)+"&offset="+artOffset+"&face="+artFace+"&fresh="+(fresh?"1":"0"));
   if(!append)bestOption=r.options[0]||null;
-  $("art-status").textContent=r.total?r.total+" versiones · ordenadas por DPI":"Sin resultados. Prueba otro nombre de búsqueda, usa el nombre sin edición o sube la imagen manualmente.";
+  $("art-status").textContent=r.total?r.total+" versiones · estilo preferido primero":"Sin resultados. Prueba otro nombre de búsqueda, usa el nombre sin edición o sube la imagen manualmente.";
   for(const a of r.options){
     const box=el("div",undefined,"card"),img=el("img");img.loading="lazy";img.alt=a.label;img.referrerPolicy="no-referrer";
     if(/^https:\/\//.test(a.image_url))img.src=a.image_url;
     const b=el("button","Usar arte");b.onclick=()=>run(async()=>{await changeCard(artIndex,{art:a.value,face:artFace});$("art-dialog").close();},"Descargando arte…");
-    box.append(img,el("small",a.label),b);$("arts").append(box);
+    box.append(img,el("small",a.label),b);
+    const c=current.entries.find(x=>x.index===artIndex);
+    if(artFace==="front"&&!c.token&&!c.requires_back){const style=el("button","Preferir este estilo","secondary");style.onclick=()=>run(async()=>{await api("/api/projects/"+current.id+"/art-style/"+artIndex,{art:a.value,face:artFace});await refresh();await arts(false);},"Guardando estilo para nuevas cartas…");box.append(style);}
+    $("arts").append(box);
   }
   artOffset+=r.options.length;$("more").hidden=artOffset>=r.total;
 }
@@ -264,7 +269,7 @@ $("missing-tab").onclick=()=>{missingOnly=true;drawCards();};
 $("card-filter").oninput=()=>{if(current)drawCards();};
 $("quality-filter").onchange=()=>{if(current)drawCards();};
 $("scan-all").onclick=()=>run(()=>scanProjects([current.id],true,false),"Buscando todas las versiones…");
-$("best-all").onclick=()=>run(()=>scanProjects([current.id],false,true),"Seleccionando mayor DPI…");
+$("best-all").onclick=()=>run(()=>scanProjects([current.id],false,true,{[current.id]:current.entries.filter(c=>!c.front).map(c=>c.index)}),"Buscando artes faltantes…");
 $("scan-stop").onclick=()=>{stopScan=true;};
 $("reduce-tokens").onclick=()=>{if(confirm("¿Reducir las cantidades de fichas reconocidas según los generadores del mazo? Se conservan las imágenes, los reversos y las fichas excluidas."))run(()=>update("/reduce-tokens",{confirm:true}),"Calculando cantidades de fichas…");};
 $("token-form").onsubmit=e=>{e.preventDefault();run(async()=>{await update("/tokens",{name:$("token-name").value,back:$("token-back").value,quantity:Number($("token-qty").value)});$("token-form").reset();},"Añadiendo ficha…");};
@@ -286,6 +291,6 @@ $("lookup-reset").onclick=()=>run(()=>saveLookup(null),"Restaurando búsqueda or
 $("art-search").onsubmit=e=>{e.preventDefault();run(()=>arts(false),"Buscando artes…");};
 $("more").onclick=()=>run(()=>arts(true),"Buscando más artes…");
 $("art-refresh").onclick=()=>run(()=>arts(false,true),"Buscando desde cero…");
-$("art-best").onclick=()=>run(async()=>{$("query").value="";await arts(false);if(bestOption){await changeCard(artIndex,{art:bestOption.value,face:artFace});$("art-dialog").close();}},"Seleccionando mayor DPI…");
+$("art-best").onclick=()=>run(async()=>{$("query").value="";await arts(false);},"Mostrando estilo preferido…");
 $("save-art-upload").onclick=()=>run(async()=>{const f=$("art-upload").files[0];if(!f)throw new Error("Selecciona una imagen.");if(f){await changeCard(artIndex,{image:await encodeFile(f),face:artFace,confirm_official:$("official-confirm").checked});$("art-dialog").close();}},"Guardando imagen…");
 run(async()=>{await refresh();if(projects.length){selected.add(projects[0].id);await openProject(projects[0].id);}},"Cargando proyectos…");
