@@ -53,7 +53,7 @@ def test_manual_upload_repairs_missing_and_syncs_same_printing(tmp_path):
     assert a.resolved[0].front_path.is_file()
     assert a.resolved[0].front_path == b.resolved[0].front_path
     assert a.card_count() == 2 and b.card_count() == 3
-    assert c.resolved[0].front_path is None
+    assert c.resolved[0].front_path == a.resolved[0].front_path
     d = app.add(text="4 Bolt (m21) 1", tokens=False)
     assert d.resolved[0].front_path == a.resolved[0].front_path
 
