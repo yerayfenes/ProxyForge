@@ -258,8 +258,13 @@ $("import").onclick=()=>run(async()=>{
 },"Importando mazos, fichas e imágenes…");
 $("generate").onclick=()=>run(async()=>{
   if(!selected.size)throw new Error("Selecciona al menos un mazo.");
+  invalidate();
   const r=await api("/api/order",{ids:projects.filter(p=>selected.has(p.id)).map(p=>p.id)});
-  $("download").href=r.url;$("download").hidden=false;
+  const link=$("download");
+  link.href=r.url;link.download="pedido_soriano.pdf";link.hidden=false;
+  // Same-origin attachment: let the browser stream it to disk, not a JS
+  // Blob holding hundreds of MB. Keep the link for blocked auto-downloads.
+  link.click();
 },"Generando PDF para Soriano…");
 $("rename").onclick=()=>run(()=>update("",{name:$("project-name").value}),"Guardando…");
 $("back").onchange=()=>run(()=>update("",{common_back:$("back").value}),"Guardando reverso…");
