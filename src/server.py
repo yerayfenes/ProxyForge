@@ -71,7 +71,8 @@ def handler_for(app):
                     self.json(app.detail(app.get(parts[2])))
                 elif len(parts) == 5 and parts[:2] == ["api", "projects"] and parts[3] == "arts":
                     self.json(app.art_options(app.get(parts[2]), int(parts[4]),
-                                              query.get("q", [""])[0], query.get("offset", ["0"])[0]))
+                                              query.get("q", [""])[0], query.get("offset", ["0"])[0],
+                                              query.get("face", ["front"])[0], query.get("fresh", ["0"])[0] == "1"))
                 elif len(parts) == 6 and parts[:2] == ["api", "projects"] and parts[3] == "image":
                     item = app.index(app.get(parts[2]), int(parts[4]))
                     if parts[5] not in ("front", "back"):
@@ -128,6 +129,8 @@ def handler_for(app):
                         p = app.change(p, data)
                     elif parts[3:] == ["retry"]:
                         p = app.retry(p)
+                    elif len(parts) == 5 and parts[3] == "scan":
+                        p = app.scan_card(p, int(parts[4]), fresh=bool(data.get("fresh")), best=bool(data.get("best")))
                     elif parts[3:] == ["tokens"]:
                         p = app.add_token(p, data["name"], data.get("back", ""), data["quantity"])
                     elif len(parts) == 5 and parts[3] == "cards":
