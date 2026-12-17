@@ -292,7 +292,7 @@ class Soriano:
             self.publish(item, token, "back")
         return self.apply_item(item, token)
 
-    def resolve_batch(self, pid, entries, token_start):
+    def resolve_batch(self, pid, entries, token_start, report=None):
         """Plan unique missing faces, download concurrently, publish serially.
 
         The workers never mutate the canonical bank or project JSON. Existing
@@ -300,6 +300,7 @@ class Soriano:
         """
         start = time.monotonic()
         tasks = {}
+        new_indexes = []
         def key(card, token):
             return (name_key(card.name, token), card.requires_back)
 
@@ -307,15 +308,24 @@ class Soriano:
             token = i >= token_start
             item = self.apply_item(original, token)
             card = item.card
-            if not self.valid(item.front_path) or (card.requires_back and not self.valid(item.back_path)):
+            missing_front = not self.valid(item.front_path) or (card.requires_back and not self.valid(item.back_path))
+            missing_back = bool(card.back_name and not card.requires_back and not self.valid(item.back_path))
+            if missing_front or missing_back:
+                new_indexes.append(i)
+            if missing_front:
                 front = card.model_copy(update={"back_name": None, "back_art": None,
                                                 "back_search_name": None}) if card.back_name else card
                 tasks.setdefault(key(front, token), front)
-            if card.back_name and not card.requires_back and not self.valid(item.back_path):
+            if missing_back:
                 reverse = DeckCard(name=card.back_name, quantity=1,
                                    search_name=card.back_search_name, art=card.back_art)
                 tasks.setdefault(key(reverse, token), reverse)
 
+        if report is not None:
+            report.update(new_indexes=new_indexes, reused_entries=len(entries)-len(new_indexes),
+                          unique_missing_faces=len(tasks))
+        logging.info("Import preflight: %d cached references, %d references needing images, %d unique missing face requests",
+                     len(entries)-len(new_indexes), len(new_indexes), len(tasks))
         prepared = {}
         if tasks:
             inputs = list(tasks.values())
@@ -349,9 +359,41 @@ class Soriano:
                      len(entries), len(tasks), self.workers, time.monotonic()-start)
         return resolved
 
+    def recover_bank_index(self, projects):
+        """Recover missing index entries from known project faces, not filenames.
+
+        A complete verified pair is required for physical DFCs. Never infer
+        rules identity or a single-faced layout from an unindexed PNG name.
+        """
+        candidates = []
+        for p in projects:
+            if p.kind == "custom_tokens":
+                continue
+            for i, item in enumerate(p.resolved):
+                token = i >= p.token_start
+                card = item.card
+                for face in ("front", "back") if card.back_name and not card.requires_back else ("front",):
+                    name = card.name if face == "front" else card.back_name
+                    path = item.front_path if face == "front" else item.back_path
+                    if not self.valid(path) or (card.requires_back and not self.valid(item.back_path)):
+                        continue
+                    _, record = self.bank_record(name, token, card.requires_back, bool(card.back_name))
+                    if record and self.valid(record.get("path")) and (not card.requires_back or self.valid(record.get("back_path"))):
+                        continue
+                    dpi = estimate_print_dpi(path) or 0
+                    candidates.append((dpi, item, token, face))
+        for _, item, token, face in sorted(candidates, key=lambda x:x[0], reverse=True):
+            try:
+                self.publish(item, token, face)
+            except (OSError, ValueError):
+                logging.exception("Could not recover image bank entry for %s", item.card.name)
+        if candidates:
+            self.save_selections()
+
     def migrate_name_bank(self):
         projects = self.store.list()
         if self.selection_path.is_file():
+            self.recover_bank_index(projects)
             for p in projects:
                 if self.apply_selections(p):
                     self.store.save(p)
@@ -483,7 +525,7 @@ class Soriano:
         return dict(self.summary(p), source=p.source_url, warnings=p.token_warnings,
                     common_back=p.common_back.name, common_back_padding=padding.get(p.common_back), entries=entries)
 
-    def add(self, url="", text="", name="mazo", tokens=True):
+    def add(self, url="", text="", name="mazo", tokens=True, report=None):
         if url.strip():
             name, text = import_deck_url(url)
         cards = parse_deck_text(text)
@@ -500,7 +542,7 @@ class Soriano:
             extra, warnings = discover_tokens(cards)
             cards.extend(extra)
         pid = uuid4().hex
-        resolved = self.resolve_batch(pid, [ResolvedCard(card=card) for card in cards], count)
+        resolved = self.resolve_batch(pid, [ResolvedCard(card=card) for card in cards], count, report=report)
         p = Project(id=pid, name=name.strip() or "mazo", source_url=url, deck_text=text,
                     resolved=resolved, token_start=count, token_warnings=warnings,
                     common_back=self.default)
@@ -899,7 +941,7 @@ class Soriano:
                     continue
                 dpi = (estimate_print_dpi(item.front_path) or 0) if self.valid(item.front_path) else 0
                 options = [ArtOption.model_validate(v) for v in self.catalog.get(self.lookup_name(card), [])]
-                eligible = [o.value for o in options if self.option_dpi(o) > dpi]
+                eligible = [o.value for o in options if self.option_dpi(o) > dpi and o.value != card.art]
                 if eligible:
                     candidates.setdefault(k, (i, dpi, card, eligible))
 
@@ -949,6 +991,8 @@ class Soriano:
         if best and i < p.token_start and not card.requires_back and not choice.get("manual") and not (card.art or "").startswith("file:"):
             current_dpi = estimate_print_dpi(item.front_path) if item.front_path and item.front_path.is_file() else 0
             for option in options:
+                if option.value == card.art and self.valid(item.front_path):
+                    continue
                 if item.front_path and item.front_path.is_file() and self.option_dpi(option) <= (current_dpi or 0):
                     break
                 try:
