@@ -24,7 +24,7 @@ services:
       - ./output:/app/output
       - ./data:/app/data
       - ./src:/app/src
-    entrypoint: ["streamlit", "run", "src/app.py", "--server.address=0.0.0.0", "--server.port=8501", "--server.headless=true"]
+    entrypoint: ["streamlit", "run", "src/soriano_app.py", "--server.address=0.0.0.0", "--server.port=8501", "--server.headless=true"]
 
   # Test suite (offline). Only runs on demand: docker compose run --rm tests
   tests:
