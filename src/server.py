@@ -120,6 +120,8 @@ def handler_for(app):
                         except Exception as exc:
                             errors.append(str(exc))
                     self.json({"projects": results, "errors": errors})
+                elif parts == ["api", "custom-project"]:
+                    self.json(app.detail(app.create_token_project(data.get("name", ""))), 201)
                 elif parts == ["api", "order"]:
                     path = app.order(data["ids"])
                     self.json({"url": "/api/pdf/" + path.parent.name})
@@ -131,6 +133,8 @@ def handler_for(app):
                         p = app.retry(p)
                     elif len(parts) == 5 and parts[3] == "scan":
                         p = app.scan_card(p, int(parts[4]), fresh=bool(data.get("fresh")), best=bool(data.get("best")))
+                    elif parts[3:] == ["custom-tokens"]:
+                        p = app.add_custom_token(p, data)
                     elif parts[3:] == ["tokens"]:
                         p = app.add_token(p, data["name"], data.get("back", ""), data["quantity"])
                     elif len(parts) == 5 and parts[3] == "cards":
