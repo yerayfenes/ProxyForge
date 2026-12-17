@@ -77,7 +77,8 @@ class ToneAdjustment(NamedTuple):
 class PdfWriter:
     """Accumulate pages and images, then write a PDF 1.4 file."""
 
-    def __init__(self) -> None:
+    def __init__(self, square_corners: bool = False) -> None:
+        self.square_corners = square_corners
         # Object 1 is the catalog and object 2 the page tree (written on save).
         self._objects: list[bytes] = [b"", b""]
         self._page_refs: list[int] = []
@@ -110,7 +111,7 @@ class PdfWriter:
         key = (str(path), size, tone)
         if key not in self._image_names:
             name = f"Im{len(self._image_names) + 1}"
-            self._image_refs[name] = self._add_object(_image_object(path, size, tone))
+            self._image_refs[name] = self._add_object(_image_object(path, size, tone, self.square_corners))
             self._image_names[key] = name
         return self._image_names[key]
 
@@ -206,6 +207,7 @@ def _image_object(
     path: Path,
     size: tuple[int, int] | None,
     tone: ToneAdjustment | None = None,
+    square_corners: bool = False,
 ) -> bytes:
     """Image XObject for ``path``, reusing the file's own compressed data.
 
@@ -214,6 +216,8 @@ def _image_object(
     """
     with Image.open(path) as src:
         src.load()
+        if square_corners and ("A" in src.getbands() or "transparency" in src.info):
+            src = _square_alpha_corners(src)
         resample = size is not None and src.size != size
         if tone is not None and not resample:
             return _png_image_object(tone.apply(src))
@@ -232,6 +236,44 @@ def _image_object(
             if _is_plain_rgb8_png(png):
                 return _png_image_object(src, png)
         return _png_image_object(src.convert("RGB"))
+
+
+def _square_alpha_corners(source: Image.Image) -> Image.Image:
+    """Replace transparent rounded corners with the nearby printed border.
+
+    Keep all opaque pixels untouched; extend the edge color into transparent
+    pixels at the original pixel dimensions. No rounding mask is applied.
+    """
+    rgba = source.convert("RGBA")
+    alpha = rgba.getchannel("A")
+    if alpha.getextrema() == (255, 255):
+        return rgba.convert("RGB")
+    rgb = rgba.convert("RGB")
+    width, height = rgba.size
+    pixels = rgba.load()
+    result = rgb.copy()
+    out = result.load()
+    # Scan only rows containing transparency; copy the nearest opaque
+    # edge pixel on each side so different border colors are retained.
+    for y in range(height):
+        row = alpha.crop((0, y, width, y + 1))
+        if row.getextrema() == (255, 255):
+            continue
+        left = next((x for x in range(width) if pixels[x, y][3] == 255), None)
+        right = next((x for x in range(width - 1, -1, -1) if pixels[x, y][3] == 255), None)
+        if left is None or right is None:
+            # Entire transparent row: use the nearest nonempty row.
+            nearby = next((r for d in range(1, height) for r in (y-d, y+d)
+                           if 0 <= r < height and alpha.crop((0, r, width, r+1)).getextrema()[1] == 255), None)
+            if nearby is None:
+                continue
+            for x in range(width):
+                out[x, y] = rgb.getpixel((x, nearby))
+            continue
+        for x in range(width):
+            if pixels[x, y][3] < 255:
+                out[x, y] = rgb.getpixel((left if x < width / 2 else right, y))
+    return result
 
 
 def _jpeg_image_object(data: bytes, size: tuple[int, int], mode: str) -> bytes:
