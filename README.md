@@ -66,6 +66,10 @@ The original deck reference and quantity are preserved. Successful artwork selec
 
 In **Mis proyectos**, select **Proyecto de tokens custom**, give it a name, and upload an image for each token. Choose its quantity and whether the reverse uses the same image, another uploaded token image, or the project's common back. Preview both faces before saving. Change quantities or replace either face later; zero copies excludes an entry from printing. Custom projects are local-only and never search remote art or overwrite ordinary deck artwork selections. Select them alongside decks in **Pedido conjunto**, or print them independently.
 
+## Removing projects
+
+Open a project and choose **Eliminar proyecto**, then confirm. It is removed from the library and combined-order selection. Its JSON is archived under `output/deleted-projects/`; shared artwork, uploaded images and previously generated PDFs remain. Both deck and custom-token projects support removal.
+
 ## Storage
 
 ```text
@@ -84,7 +88,7 @@ On launch, existing per-project image files are copied into the shared cache and
 
 ## Print settings
 
-A4, 63 × 88 mm trim, 3 × 3 grid, 2 mm bleed, 5 mm gutter, crop marks, square corners, original image resolution. Odd pages are fronts, even pages are mirrored backs for long-edge duplex. Color profiles are preserved as supported by the image writer; no automatic printer-specific CMYK conversion or PDF/X certification. Confirm requirements with Soriano before ordering.
+A4, 63 × 88 mm trim, 3 × 3 grid, at least 2 mm bleed per side, 5 mm trim-to-trim gutter (2 + 1 + 2 mm), outer guillotine crop marks, square corners, original image resolution. Soriano recommends around 3 mm separation; 3 mm trim-to-trim would overlap two independent 2 mm bleeds, so this preset uses 5 mm. Export preflight rejects reduced bleed or clipped crop marks. Physical rounding is done by the printer at its default 4 mm diameter, not drawn into the PDF. Transparent corners and small white cutouts against dark borders are repaired conservatively; ambiguous opaque artwork should be reviewed. Odd pages are fronts, even pages are mirrored backs for long-edge duplex. Color profiles are preserved as supported by the image writer; no automatic printer-specific CMYK conversion or PDF/X certification. Confirm requirements with Soriano before ordering.
 
 The previous multi-TCG CLI and core strategy tests remain for compatibility, but the web workflow is exclusively Magic/Soriano. The old Streamlit application and its framework-specific tests have been removed.
 
