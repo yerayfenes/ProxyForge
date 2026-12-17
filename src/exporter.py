@@ -360,7 +360,7 @@ class Exporter:
         if item.back_path is not None:
             return item.back_path
         card = item.card
-        if self.default_back is None or card.front_only or card.back_name:
+        if self.default_back is None or card.front_only or card.back_name or card.requires_back:
             return None
         return self.default_back
 
@@ -529,13 +529,31 @@ class Exporter:
         strategy = self._strategy_for(tcg)
         if strategy is None:
             return ResolvedCard(card=card)
-        card = self._pin_card(card, strategy)
+        verify_faces = getattr(strategy, "soriano_faces", None) if self.soriano else None
+        if verify_faces is not None:
+            checked = verify_faces(card)
+            if checked is None:
+                logger.warning("Cannot verify physical faces for '%s'; blocking Soriano export.", card.name)
+                return ResolvedCard(card=card)
+            card = checked
+            # Single-faced cards may have an explicit paired token back.
+            # Do not let an MPC name-only DFC match override Scryfall.
+            if not card.requires_back:
+                art = card.art if is_file_art(card.art) else strategy.pin_art(card.name, card.art)
+                back_art = card.back_art
+                if card.back_name and not is_file_art(back_art):
+                    back_art = strategy.pin_art(card.back_name, back_art)
+                card = card.model_copy(update={"art": art, "back_art": back_art})
+        else:
+            card = self._pin_card(card, strategy)
         front_path = self._fetch_single_image(tcg, card.name, card.art, images_dir, unique)
         if front_path is None:
             return ResolvedCard(card=card)
         if card.front_only:
             return ResolvedCard(card=card, front_path=front_path)
         if not card.back_name:
+            if verify_faces is not None and not card.requires_back:
+                return ResolvedCard(card=card, front_path=front_path)
             back_path = self._fetch_automatic_back(
                 strategy, tcg, card.name, _strategy_art(card.art), images_dir, unique
             )
