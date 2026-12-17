@@ -51,6 +51,7 @@ class DeckCard(BaseModel):
             "follows the front-face 'foil' flag so front/back pages stay aligned."
         ),
     )
+    requires_back: bool = Field(default=False, description="A real double-faced token must have both faces before printing.")
     front_only: bool = Field(
         default=False,
         description=(
