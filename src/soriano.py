@@ -558,6 +558,7 @@ class Soriano:
             back = item.back_path and item.back_path.is_file()
             entries.append({
                 "index": i, "name": card.name, "quantity": card.quantity,
+                "bank_key": name_key(card.name, i >= p.token_start),
                 "token": i >= p.token_start, "excluded": i in p.excluded_tokens,
                 "requires_back": card.requires_back, "back_name": card.back_name,
                 "art": card.art, "front": bool(front), "back": bool(back),
