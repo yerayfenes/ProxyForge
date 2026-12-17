@@ -308,6 +308,8 @@ class Exporter:
         for item in resolved:
             if item.front_path is None or not item.front_path.is_file():
                 raise ValueError(f"Missing front image for {item.card.name}; resolve it first.")
+            if item.card.requires_back and (item.back_path is None or not item.back_path.is_file()):
+                raise ValueError(f"Missing required reverse for {item.card.name}.")
             back = self._back_of(item)
             if not item.card.front_only and (back is None or not back.is_file()):
                 raise ValueError(
