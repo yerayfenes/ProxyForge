@@ -26,7 +26,7 @@ from .parser import parse_deck_text
 from .projects import Project, ProjectStore, combine_projects
 from .strategies.local import LocalStrategy
 from .strategies.mtg import MTGStrategy, _parse_card_reference, _collector_key
-from .tokens import discover_tokens
+from .tokens import discover_tokens, custom_token_name, parse_token_list, pair_token_entries
 
 
 class Soriano:
@@ -279,7 +279,14 @@ class Soriano:
 
     def resolve_with_bank(self, pid, item, token=False, resolver=None):
         """Reuse the active name before contacting either image source."""
-        resolve = resolver or (lambda card: self.resolve_entry(pid, card))
+        underlying = resolver or (lambda card: self.resolve_entry(pid, card))
+        def resolve(card):
+            if token and custom_token_name(card.name):
+                path = None
+                if (card.art or "").startswith("file:") and card.art[5:] in self.backs():
+                    path = self.images / card.art[5:]
+                return ResolvedCard(card=card, front_path=path)
+            return underlying(card)
         item = self.apply_item(item, token)
         card = item.card
         if not self.valid(item.front_path) or (card.requires_back and not self.valid(item.back_path)):
@@ -337,11 +344,13 @@ class Soriano:
             if missing_front:
                 front = card.model_copy(update={"back_name": None, "back_art": None,
                                                 "back_search_name": None}) if card.back_name else card
-                tasks.setdefault(key(front, token), front)
+                if not (token and custom_token_name(front.name)):
+                    tasks.setdefault(key(front, token), front)
             if missing_back:
                 reverse = DeckCard(name=card.back_name, quantity=1,
                                    search_name=card.back_search_name, art=card.back_art)
-                tasks.setdefault(key(reverse, token), reverse)
+                if not (token and custom_token_name(reverse.name)):
+                    tasks.setdefault(key(reverse, token), reverse)
 
         if report is not None:
             report.update(new_indexes=new_indexes, reused_entries=len(entries)-len(new_indexes),
@@ -571,7 +580,8 @@ class Soriano:
                 "back_padding": padding.get(item.back_path),
             })
         return dict(self.summary(p), source=p.source_url, warnings=p.token_warnings,
-                    common_back=p.common_back.name, common_back_padding=padding.get(p.common_back), entries=entries)
+                    common_back=p.common_back.name, common_back_padding=padding.get(p.common_back), entries=entries,
+                    token_list=self.token_list(p) if p.kind == "deck" else [])
 
     def add(self, url="", text="", name="mazo", tokens=True, report=None):
         if url.strip():
@@ -768,7 +778,8 @@ class Soriano:
             # A missing image can be supplied independently of the other face.
             # Verify physical layout before allowing a common reverse.
             verify = getattr(self.strategy, "soriano_faces", None)
-            if verify:
+            local_token = i >= p.token_start and custom_token_name(card.name if face == "front" else card.back_name)
+            if verify and not local_token and not (i >= p.token_start and custom_token_name(card.name) and face == "back"):
                 checked = verify(self.lookup_card(card))
                 if checked is None:
                     raise ValueError("No se pudo verificar el tipo de carta. Reintenta la búsqueda.")
@@ -792,6 +803,8 @@ class Soriano:
                 item = item.model_copy(update={"card": card, "back_path": target})
         elif "art" in data:
             art = data["art"]
+            if i >= p.token_start and custom_token_name(card.name if data.get("face", "front") == "front" else card.back_name):
+                raise ValueError("Sube una imagen propia para esta ficha personalizada.")
             if art is not None and not isinstance(art, str):
                 raise ValueError("Arte no válido.")
             # Arbitrary local path markers must never be accepted from the web.
@@ -886,6 +899,89 @@ class Soriano:
         self.store.save(p)
         return p
 
+    def token_list(self, p):
+        """Editable front reserves plus any manually selected back-only types."""
+        fronts, backs = {}, {}
+        for i, item in enumerate(p.resolved[p.token_start:], p.token_start):
+            if i in p.excluded_tokens:
+                continue
+            card = item.card
+            key = name_key(card.name, True)
+            name, qty = fronts.get(key, (card.name, 0))
+            fronts[key] = (name, qty + card.quantity)
+            if card.back_name and not card.requires_back:
+                key = name_key(card.back_name, True)
+                name, qty = backs.get(key, (card.back_name, 0))
+                backs[key] = (name, qty + card.quantity)
+        return [{"name": name, "quantity": qty, "key": key} for key, (name, qty) in
+                list(fronts.items()) + [(k,v) for k,v in backs.items() if k not in fronts]]
+
+    def replace_token_list(self, p, text):
+        """Replace only the token section, with a bank-first full re-pair."""
+        if p.kind != "deck":
+            raise ValueError("La lista de fichas pertenece a un mazo.")
+        requested = parse_token_list(text)
+        old = {}
+        for item in p.resolved[p.token_start:]:
+            card = item.card
+            old[name_key(card.name, True)] = item
+            self.publish(item, True)
+            if card.back_name and not card.requires_back:
+                reverse = ResolvedCard(card=DeckCard(name=card.back_name, quantity=1,
+                    art=card.back_art, search_name=card.back_search_name), front_path=item.back_path)
+                old.setdefault(name_key(card.back_name, True), reverse)
+                self.publish(item, True, "back")
+        self.save_selections()
+        singles = {}
+        canonical = getattr(self.strategy, "manual_token_reference", None)
+        for name, qty in requested:
+            key = name_key(name, True)
+            record = self.selections.get(key)
+            prior = old.get(key)
+            if custom_token_name(name):
+                card = DeckCard(name=name, quantity=qty)
+            elif record and self.valid(record.get("path")) and (
+                    not record.get("back_path") or self.valid(record["back_path"])):
+                card = DeckCard(name=record.get("name") or name, quantity=qty,
+                                art=record.get("art"), search_name=record.get("search_name"),
+                                requires_back=bool(record.get("back_path")))
+            elif prior is not None and prior.card.requires_back:
+                card = prior.card.model_copy(update={"quantity": qty})
+            else:
+                _, edition, number = _parse_card_reference(name)
+                matches = [(k, v) for k, v in self.selections.items()
+                           if k.startswith("token:" + card_name(name).casefold() + "|")
+                           and self.valid(v.get("path"))]
+                if not edition and not number and len(matches) > 1:
+                    raise ValueError("Ficha ambigua: " + name + ". Elige: " +
+                                     "; ".join(v["name"] for _, v in matches))
+                if not edition and not number and len(matches) == 1:
+                    _, v = matches[0]
+                    card = DeckCard(name=v["name"], quantity=qty, art=v.get("art"),
+                                    search_name=v.get("search_name"),
+                                    requires_back=bool(v.get("back_path")))
+                elif canonical:
+                    card = canonical(name).model_copy(update={"quantity": qty})
+                else:
+                    card = DeckCard(name=name, quantity=qty)
+            key = name_key(card.name, True)
+            if key in singles:
+                previous = singles[key]
+                qty = previous.quantity + card.quantity
+                if qty > 999:
+                    raise ValueError("Máximo 999 copias por ficha.")
+                card = previous.model_copy(update={"quantity": qty})
+            singles[key] = card
+        entries = [ResolvedCard(card=card) for card in singles.values()]
+        resolved = self.resolve_batch(p.id, entries, 0)
+        paired = pair_token_entries(resolved)
+        p.resolved = p.resolved[:p.token_start] + paired
+        p.excluded_tokens.clear()
+        p.token_warnings = []
+        self.save_selections()
+        self.store.save(p)
+        return p
+
     def add_token(self, p, name, back, quantity):
         if p.kind == "custom_tokens":
             raise ValueError("Sube las imágenes de la ficha personalizada.")
@@ -939,7 +1035,7 @@ class Soriano:
         for i in indexes:
             card = p.resolved[i].card
             for name in (self.lookup_name(card), self.lookup_name(card, "back") if card.back_name else None):
-                if name and (fresh or name not in self.catalog):
+                if name and not custom_token_name(name) and (fresh or name not in self.catalog):
                     k = card_name(name).casefold()
                     if not fresh and k in known:
                         self.catalog[name] = known[k]
@@ -1138,9 +1234,9 @@ class Soriano:
             return p
         item = self.index(p, i)
         card = item.card
-        options = self.lookup_arts(self.lookup_name(card), fresh)
+        options = [] if custom_token_name(card.name) else self.lookup_arts(self.lookup_name(card), fresh)
         # Discover both faces of paired ordinary tokens, too.
-        if card.back_name and not card.requires_back:
+        if card.back_name and not card.requires_back and not custom_token_name(card.back_name):
             self.lookup_arts(self.lookup_name(card, "back"), fresh)
         choice = self.selections.get(name_key(card.name, i >= p.token_start), {})
         if best and i < p.token_start and not card.requires_back and not choice.get("manual") and not (card.art or "").startswith("file:") and not self.valid(item.front_path) and not self.valid(choice.get("path")):
@@ -1171,6 +1267,8 @@ class Soriano:
         name = self.lookup_name(card, face)
         if not name:
             raise ValueError("Esta carta usa el reverso común.")
+        if i >= p.token_start and custom_token_name(card.name if face == "front" else card.back_name):
+            return {"total": 0, "options": []}
         words = query.casefold().split()
         options = [a for a in self.lookup_arts(name, fresh)
                    if all(w in (a.label + " " + a.keywords).casefold() for w in words)]
