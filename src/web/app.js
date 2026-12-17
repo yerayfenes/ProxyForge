@@ -127,13 +127,14 @@ async function openArts(i,face="front",search=true){
   const c=current.entries.find(x=>x.index===i);
   $("art-title").textContent=(face==="back"?(c.back_name||c.name)+" · Reverso":c.name+" · Anverso");
   $("official-confirm-wrap").hidden=!c.requires_back;
-  $("art-refresh").hidden=c.requires_back;
-  $("art-best").hidden=c.requires_back;
-  $("art-search").hidden=c.requires_back;
+  const locked=c.requires_back&&face==="back";
+  $("art-refresh").hidden=locked;
+  $("art-best").hidden=locked;
+  $("art-search").hidden=locked;
   $("arts").replaceChildren();$("more").hidden=true;
   $("art-status").textContent=c.requires_back?"Conserva las dos caras oficiales de la misma edición. Si falta una, puedes subirla manualmente.": "Puedes buscar versiones o subir una imagen propia.";
   $("art-dialog").showModal();
-  if(search&&!c.requires_back)await arts(false);
+  if(search&&!locked)await arts(false);
 }
 async function arts(append,fresh=false){
   if(!append){artOffset=0;bestOption=null;$("arts").replaceChildren();}
@@ -206,6 +207,6 @@ $("close-art").onclick=()=>$("art-dialog").close();
 $("art-search").onsubmit=e=>{e.preventDefault();run(()=>arts(false),"Buscando artes…");};
 $("more").onclick=()=>run(()=>arts(true),"Buscando más artes…");
 $("art-refresh").onclick=()=>run(()=>arts(false,true),"Buscando desde cero…");
-$("art-best").onclick=()=>run(async()=>{if(!bestOption)await arts(false);if(bestOption){await changeCard(artIndex,{art:bestOption.value,face:artFace});$("art-dialog").close();}},"Seleccionando mayor DPI…");
-$("art-upload").onchange=()=>run(async()=>{const f=$("art-upload").files[0];if(f){await changeCard(artIndex,{image:await encodeFile(f),face:artFace,confirm_official:$("official-confirm").checked});$("art-dialog").close();}},"Guardando imagen…");
+$("art-best").onclick=()=>run(async()=>{$("query").value="";await arts(false);if(bestOption){await changeCard(artIndex,{art:bestOption.value,face:artFace});$("art-dialog").close();}},"Seleccionando mayor DPI…");
+$("save-art-upload").onclick=()=>run(async()=>{const f=$("art-upload").files[0];if(!f)throw new Error("Selecciona una imagen.");if(f){await changeCard(artIndex,{image:await encodeFile(f),face:artFace,confirm_official:$("official-confirm").checked});$("art-dialog").close();}},"Guardando imagen…");
 run(async()=>{await refresh();if(projects.length){selected.add(projects[0].id);await openProject(projects[0].id);}},"Cargando proyectos…");
