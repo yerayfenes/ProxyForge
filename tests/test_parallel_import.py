@@ -175,6 +175,8 @@ def test_parallel_dpi_upgrade_falls_back_and_keeps_manual_choices(tmp_path):
     p = app.add(text="1 Bolt\n1 Plains",tokens=False)
     app.selections["plains"]["manual"] = True
     previous = p.resolved[1].card.art
+    # Automatic fallback is now permitted only for a genuinely missing image.
+    p.resolved[0].front_path.unlink()
     app.scan_batch(p,[0,1],best=True)
     p = app.get(p.id)
     assert p.resolved[0].card.art == "mpc:second"
