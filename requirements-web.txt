@@ -1,2 +1,2 @@
+# Compatibility with old installation instructions; no web framework required.
 -r requirements.txt
-streamlit>=1.64.0
