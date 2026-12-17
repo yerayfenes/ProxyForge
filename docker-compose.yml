@@ -5,6 +5,7 @@ services:
       - "127.0.0.1:8501:8501"
     environment:
       PROXYFORGE_WORKERS: "${PROXYFORGE_WORKERS:-12}"
+      PROXYFORGE_PDF_WORKERS: "${PROXYFORGE_PDF_WORKERS:-4}"
     volumes:
       - ./input:/app/input
       - ./output:/app/output
