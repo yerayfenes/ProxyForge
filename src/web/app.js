@@ -170,30 +170,34 @@ async function arts(append,fresh=false){
 async function scanProjects(ids,fresh,best){
   stopScan=false;
   $("scan-stop").hidden=false;$("scan-progress").hidden=false;
-  const targets=[];
-  for(const id of ids){const p=await api("/api/projects/"+id);for(const c of p.entries)if(!c.excluded)targets.push([id,p.name,c]);}
-  const bar=$("scan-progress");bar.max=Math.max(1,targets.length);bar.value=0;
-  let done=0,errors=0;
-  const refreshed=new Set();
+  const groups=[];
+  for(const id of ids){const p=await api("/api/projects/"+id);if(p.kind!=="custom_tokens")groups.push([id,p.name,p.entries.filter(c=>!c.excluded)]);}
+  const total=groups.reduce((sum,g)=>sum+g[2].length,0);
+  const bar=$("scan-progress");bar.max=Math.max(1,total);bar.value=0;
+  let done=0,errors=0,reset=fresh;
   try{
-    for(const [id,name,c] of targets){
-      if(stopScan)break;
-      $("scan-status").textContent=done+"/"+targets.length+" · "+name+" · "+c.name;
-      try{
-        const searchKey=JSON.stringify([c.search_name||c.name,c.back_search_name||c.back_name]);
-        const doFresh=fresh&&!refreshed.has(searchKey);
-        await api("/api/projects/"+id+"/scan/"+c.index,{fresh:doFresh,best});
-        refreshed.add(searchKey);
-      }catch(e){errors++;console.warn(c.name,e);}
-      done++;bar.value=done;
+    outer: for(const [id,name,entries] of groups){
+      for(let i=0;i<entries.length;i+=24){
+        if(stopScan)break outer;
+        const batch=entries.slice(i,i+24);
+        $("scan-status").textContent=done+"/"+total+" · "+name+" · buscando "+batch.length+" referencias en paralelo";
+        try{
+          const r=await api("/api/projects/"+id+"/scan-batch",{indexes:batch.map(c=>c.index),fresh,best,reset});
+          reset=false;
+          errors+=r.errors.length;
+          for(const error of r.errors)console.warn(error);
+        }catch(e){errors+=batch.length;console.warn(name,e);}
+        done+=batch.length;bar.value=done;
+      }
     }
   }finally{
     $("scan-stop").hidden=true;
-    $("scan-status").textContent=(stopScan?"Búsqueda detenida":"Búsqueda terminada")+" · "+done+"/"+targets.length+" referencias"+(errors?" · "+errors+" errores":"");
+    $("scan-status").textContent=(stopScan?"Búsqueda detenida":"Búsqueda terminada")+" · "+done+"/"+total+" referencias"+(errors?" · "+errors+" errores":"");
     imageRevision++;invalidate();await refresh();
     if(current){current=await api("/api/projects/"+current.id);await drawDetail();}
   }
 }
+
 let removeId=null;
 $("remove-project").onclick=()=>{
   if(!current||busy)return;
