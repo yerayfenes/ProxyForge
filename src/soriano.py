@@ -19,6 +19,7 @@ from PIL import Image, ImageDraw, ImageFont
 from .exporter import Exporter, estimate_print_dpi, _source_bleed_mm
 from .padding import analyze_padding
 from .models import ArtOption, DeckCard, ResolvedCard
+from .art_style import DEFAULT_STYLE, style_from_option, style_rank
 from .image_bank import card_name, name_key, filename, write_png
 from .moxfield import import_deck_url
 from .parser import parse_deck_text
@@ -73,6 +74,14 @@ class Soriano:
             self.selections = json.loads(self.selection_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             self.selections = {}
+        self.style_path = self.output / "art_style.json"
+        self.art_style = dict(DEFAULT_STYLE)
+        try:
+            saved = json.loads(self.style_path.read_text(encoding="utf-8"))
+            if isinstance(saved, dict) and saved.get("frame") in ("full-art", "standard") and isinstance(saved.get("source"), str):
+                self.art_style = {"source": saved["source"], "frame": saved["frame"]}
+        except (OSError, ValueError):
+            pass
         self.migrate_name_bank()
 
     @staticmethod
@@ -102,6 +111,19 @@ class Soriano:
             "back_name": None if resolved.requires_back else original.back_name,
             "back_search_name": None if resolved.requires_back else original.back_search_name,
         })
+
+    def set_art_style(self, p, i, value, face="front"):
+        card = self.index(p, i).card
+        if p.kind == "custom_tokens" or face != "front" or card.requires_back or i >= p.token_start:
+            raise ValueError("Elige el estilo de una carta normal.")
+        option = next((o for o in self.lookup_arts(self.lookup_name(card)) if o.value == value), None)
+        if option is None:
+            raise ValueError("Arte no encontrado; actualiza las versiones.")
+        self.art_style = style_from_option(option)
+        tmp = self.style_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.art_style, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(self.style_path)
+        return self.art_style
 
     def resolve_entry(self, pid, card):
         result = self.exporter.resolve_images(pid, [self.lookup_card(card)])[0]
@@ -333,7 +355,32 @@ class Soriano:
             prefetch = getattr(self.strategy, "prefetch_soriano_metadata", None)
             if prefetch:
                 prefetch(lookups)
+            prefer = getattr(self.strategy, "preferred_new_card", None)
+            if prefer:
+                # The canonical bank was checked before building these tasks.
+                # Select a style before downloading, not via a second pass.
+                eligible = [j for j, (k, c) in enumerate(zip(tasks, lookups))
+                            if not k[0].startswith("token:") and not c.requires_back
+                            and not (c.art or "").startswith("file:")]
+                prime = getattr(self.strategy, "prefetch_art_catalog", None)
+                if eligible and prime:
+                    prime([lookups[j].name for j in eligible])
+                with ThreadPoolExecutor(max_workers=self.workers) as pool:
+                    preferred = list(pool.map(lambda j: prefer(lookups[j], self.art_style), eligible))
+                original_lookups = list(lookups)
+                for j, candidate in zip(eligible, preferred):
+                    lookups[j] = candidate
             results = self.exporter.resolve_images(pid, lookups, workers=self.workers)
+            if prefer:
+                # A failed preferred download can fall back to the original
+                # reference; do not download another version after success.
+                fallback = [j for j in eligible if not self.valid(results[j].front_path)
+                            and lookups[j] != original_lookups[j]]
+                if fallback:
+                    recovered = self.exporter.resolve_images(pid, [original_lookups[j] for j in fallback],
+                                                             workers=self.workers)
+                    for j, result in zip(fallback, recovered):
+                        results[j] = result
             for k, card, result in zip(tasks, inputs, results):
                 prepared[k] = result.model_copy(update={"card": self.restore_reference(card, result.card)})
 
@@ -939,8 +986,11 @@ class Soriano:
                 choice = self.selections.get(k, {})
                 if i >= p.token_start or card.requires_back or card.back_name or choice.get("manual") or (card.art or "").startswith("file:"):
                     continue
-                dpi = (estimate_print_dpi(item.front_path) or 0) if self.valid(item.front_path) else 0
+                if self.valid(item.front_path) or self.valid(choice.get("path")):
+                    continue  # no automatic replacement of any stored image
+                dpi = 0
                 options = [ArtOption.model_validate(v) for v in self.catalog.get(self.lookup_name(card), [])]
+                options.sort(key=lambda o: style_rank(o, self.art_style), reverse=True)
                 eligible = [o.value for o in options if self.option_dpi(o) > dpi
                             and (o.value != card.art or not self.valid(item.front_path))]
                 if eligible:
@@ -989,9 +1039,9 @@ class Soriano:
         if card.back_name and not card.requires_back:
             self.lookup_arts(self.lookup_name(card, "back"), fresh)
         choice = self.selections.get(name_key(card.name, i >= p.token_start), {})
-        if best and i < p.token_start and not card.requires_back and not choice.get("manual") and not (card.art or "").startswith("file:"):
+        if best and i < p.token_start and not card.requires_back and not choice.get("manual") and not (card.art or "").startswith("file:") and not self.valid(item.front_path) and not self.valid(choice.get("path")):
             current_dpi = estimate_print_dpi(item.front_path) if item.front_path and item.front_path.is_file() else 0
-            for option in options:
+            for option in sorted(options, key=lambda o: style_rank(o, self.art_style), reverse=True):
                 if option.value == card.art and self.valid(item.front_path):
                     continue
                 if item.front_path and item.front_path.is_file() and self.option_dpi(option) <= (current_dpi or 0):
@@ -1023,6 +1073,7 @@ class Soriano:
         if card.requires_back:
             options = [a.model_copy(update={"value": "scryfall:" + a.value}) for a in options
                        if not a.value.startswith(("mpc:", "file:", "scryfall:"))]
+        options.sort(key=lambda o: style_rank(o, self.art_style), reverse=True)
         offset = max(0, int(offset))
         return {"total": len(options), "options": [
             dict(a.model_dump(mode="json"), dpi=self.option_dpi(a)) for a in options[offset:offset+48]]}
