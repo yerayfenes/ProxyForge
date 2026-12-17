@@ -750,6 +750,21 @@ def _render_card_back(local_dir: str | None) -> Path | None:
     )
     if not enabled:
         return None
+    source = st.radio(
+        "Origen del reverso", ("Subir imagen", "Imagen guardada"), key="card-back-source",
+        horizontal=True,
+    )
+    if source == "Imagen guardada":
+        folder = Path(local_dir or LocalStrategy.DEFAULT_IMAGES_DIR)
+        choices = sorted(p.name for p in folder.iterdir()
+                         if p.is_file() and p.suffix.lower().lstrip(".") in CUSTOM_IMAGE_TYPES) if folder.is_dir() else []
+        if not choices:
+            st.caption("No hay imágenes guardadas. Sube una imagen primero.")
+            return None
+        name = st.selectbox("Reverso guardado", choices, key="saved-card-back")
+        path = folder / name
+        st.image(_thumbnail_of(path), width=120)
+        return path
     uploaded = st.file_uploader("Imagen del reverso", type=CUSTOM_IMAGE_TYPES, key="card-back-file")
     if uploaded is None:
         st.caption("Sube la imagen del reverso para usarla en los PDFs.")
