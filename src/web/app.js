@@ -114,6 +114,7 @@ function drawCards() {
     }
     if(!custom)box.append(el("small",c.versions===null?"Versiones sin consultar":c.versions+" versiones encontradas"));
     if(c.back_name) box.append(el("small","Reverso: "+c.back_name));
+    if(c.token&&!custom){const remove=el("button","Quitar de la lista","secondary");remove.onclick=()=>openTokenList(c.bank_key);box.append(remove);}
     const label=el("label","Copias");const input=el("input");input.type="number";input.min=c.token?"0":"1";input.max="999";input.value=c.excluded?0:c.quantity;
     input.onchange=()=>run(()=>changeCard(c.index,{quantity:Number(input.value)}),"Guardando cantidad…");
     label.append(input);box.append(label);
@@ -143,7 +144,8 @@ async function openArts(i,face="front",search=true){
   $("original-reference").textContent="Referencia original: "+(face==="back"?(c.back_name||c.name):c.name);
   $("lookup-name").value=face==="back"?(c.back_search_name||c.back_name||c.name):(c.search_name||c.name);
   const custom=current.kind==="custom_tokens";
-  const locked=custom||(c.requires_back&&face==="back");
+  const localToken=c.token&&(face==="front"?c.name:c.back_name||"").toLowerCase().startsWith("custom:");
+  const locked=custom||localToken||(c.requires_back&&face==="back");
   $("custom-edit-back").hidden=!(custom&&face==="back");
   $("lookup-editor").hidden=locked;
   $("art-refresh").hidden=locked;
@@ -151,7 +153,7 @@ async function openArts(i,face="front",search=true){
   $("art-search").hidden=locked;
   $("arts").replaceChildren();$("more").hidden=true;
   $("art-status").textContent=c.requires_back?"Conserva las dos caras oficiales de la misma edición. Si falta una, puedes subirla manualmente.": "Puedes buscar versiones o subir una imagen propia.";
-  if(custom)$("art-status").textContent="Sube una imagen propia. No se consultarán servicios externos.";
+  if(custom||localToken)$("art-status").textContent="Sube una imagen propia. No se consultarán servicios externos.";
   $("art-dialog").showModal();
   if(search&&!locked)await arts(false);
 }
@@ -325,6 +327,26 @@ $("confirm-style").onclick=()=>run(async()=>{
   }
 },"Aplicando estilo a imágenes existentes…");
 
+function openTokenList(removeKey=null){
+  if(busy||!current||current.kind!=="deck")return;
+  $("token-list-text").value=current.token_list.filter(t=>t.key!==removeKey).map(t=>t.quantity+" "+t.name).join("\n");
+  $("token-list-status").textContent=removeKey?"Ficha quitada de la lista. Guarda para volver a combinar todas las caras.":"";
+  $("token-list-dialog").showModal();
+}
+$("edit-token-list").onclick=()=>openTokenList();
+$("cancel-token-list").onclick=()=>$("token-list-dialog").close();
+$("save-token-list").onclick=()=>{
+  const text=$("token-list-text").value;
+  if(!text.trim()&&!confirm("¿Quitar todas las fichas de este mazo? Las imágenes se conservan."))return;
+  run(async()=>{
+    $("token-list-status").textContent="Resolviendo fichas y combinando caras…";
+    try{
+      await update("/token-list",{text,confirm:true});
+      $("token-list-dialog").close();
+      $("scan-status").textContent="Lista de fichas actualizada · "+current.tokens+" cartas de doble cara";
+    }catch(e){$("token-list-status").textContent=e.message;throw e;}
+  },"Guardando lista de fichas…");
+};
 $("reduce-tokens").onclick=()=>{if(confirm("¿Reducir las cantidades de fichas reconocidas según los generadores del mazo? Se conservan las imágenes, los reversos y las fichas excluidas."))run(()=>update("/reduce-tokens",{confirm:true}),"Calculando cantidades de fichas…");};
 $("token-form").onsubmit=e=>{e.preventDefault();run(async()=>{await update("/tokens",{name:$("token-name").value,back:$("token-back").value,quantity:Number($("token-qty").value)});$("token-form").reset();},"Añadiendo ficha…");};
 $("close-art").onclick=()=>$("art-dialog").close();
