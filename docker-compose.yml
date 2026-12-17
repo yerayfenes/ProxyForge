@@ -3,6 +3,8 @@ services:
     build: .
     ports:
       - "127.0.0.1:8501:8501"
+    environment:
+      PROXYFORGE_WORKERS: "${PROXYFORGE_WORKERS:-12}"
     volumes:
       - ./input:/app/input
       - ./output:/app/output
