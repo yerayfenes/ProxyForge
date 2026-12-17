@@ -23,6 +23,21 @@ docker compose up --build
 
 Docker exposes the local web app only on 127.0.0.1:8501. This is a trusted local-user application, not a public hosted service.
 
+## Edit a deck's token list
+
+Open **Fichas → Editar lista y combinar fichas** in an existing deck. The editor starts with the active token reserves (including any back-only types). Delete unwanted lines, paste new names, or specify quantities, one per line. A missing quantity defaults to one. **Quitar de la lista** on a token card opens the editor with that token removed. Save to rebuild the token section only; an empty list removes all tokens.
+
+For example:
+
+```text
+3 Food
+2 Treasure
+1 custom: Rat 1/1 — can't block
+1 custom: Rat 1/1 — no abilities
+```
+
+Use exact `Name (set) collector` references to distinguish official variants. A bare name can reuse an existing unique bank reference; ambiguous names are rejected with available choices. For own artwork, use distinct `custom:` names, then upload through the missing-face controls. These names do not trigger external image searches. Cached images are reused, removed images remain in the bank, and only missing official images are downloaded. The requested quantities are guaranteed on the fronts; the next distinct requested token appears on the reverse (one type alone repeats on both sides). Official double-faced tokens retain their own reverse. Missing images block export until supplied. The operation never changes normal deck cards or deletes images.
+
 ## Automatic token quantities
 
 The automatic reserve is intentionally small: 1–2 generator copies → 1 token, 3–4 → 3, 5–7 → 4, and 8 or more → 5. Repeated triggers, variable amounts and doublers do not multiply this stock. Equivalent token printings share a reserve; emblems and reference aids default to one. Quantities remain manually editable. In an existing deck's Fichas tab, **Reducir fichas a cantidades recomendadas** reduces matching references only, preserving art, backs and exclusions; unmatched tokens are not changed. Custom token projects are unaffected.
