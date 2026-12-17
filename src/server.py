@@ -155,6 +155,10 @@ def handler_for(app):
                         p = app.scan_card(p, int(parts[4]), fresh=bool(data.get("fresh")), best=bool(data.get("best")))
                     elif parts[3:] == ["custom-tokens"]:
                         p = app.add_custom_token(p, data)
+                    elif parts[3:] == ["reduce-tokens"]:
+                        if data.get("confirm") is not True:
+                            raise ValueError("Confirma el ajuste de cantidades.")
+                        p = app.reduce_token_reserves(p)
                     elif parts[3:] == ["tokens"]:
                         p = app.add_token(p, data["name"], data.get("back", ""), data["quantity"])
                     elif len(parts) == 5 and parts[3] == "cards":
