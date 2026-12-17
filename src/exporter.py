@@ -471,6 +471,22 @@ class Exporter:
     # ------------------------------------------------------------------
     # De-duplicated downloads
     # ------------------------------------------------------------------
+    def cache_key(self, tcg: str | None, name: str, art: str | None, automatic_back: bool = False) -> str:
+        """Stable key for one printing and face, independent of project."""
+        own = is_file_art(art) and not automatic_back
+        if self.shared_images_dir is not None:
+            game = "local" if own else (tcg or self.strategy.name)
+            # Pinned source identifiers are stronger than display names.
+            identity = art if own or (art or "").startswith(("mpc:", "scryfall:")) else repr((name.casefold(), art))
+            tag = "" if own else getattr(self._strategy_for(tcg), "image_tag", "")
+            digest = hashlib.sha256(repr((game, identity, tag, automatic_back)).encode()).hexdigest()[:32]
+            return f"{game}_{digest}"
+        key = _image_key(name, art) if own else _game_key(tcg, name, art)
+        if automatic_back:
+            key += "_back"
+        tag = "" if own else getattr(self._strategy_for(tcg), "image_tag", "")
+        return f"{key}_{tag}" if tag else key
+
     def _fetch_single_image(
         self,
         tcg: str | None,
@@ -485,14 +501,9 @@ class Exporter:
         (``local`` strategy), whatever the card's game.
         """
         own_file = is_file_art(art)
-        key = _image_key(name, art) if own_file else _game_key(tcg, name, art)
+        key = self.cache_key(tcg, name, art)
         if key in unique:
             return unique[key]
-        tag = "" if own_file else getattr(self._strategy_for(tcg), "image_tag", "")
-        if tag:
-            key = f"{key}_{tag}"
-            if key in unique:
-                return unique[key]
         image_path = images_dir / f"{key}.png"
         if not image_path.exists():
             logger.info("Fetching image for '%s'...", name)
@@ -597,8 +608,8 @@ class Exporter:
                 update["back_name"], update["back_art"] = back
         return card.model_copy(update=update) if update else card
 
-    @staticmethod
     def _fetch_automatic_back(
+        self,
         strategy: TCGStrategy,
         tcg: str | None,
         name: str,
@@ -611,9 +622,7 @@ class Exporter:
         Used only when the decklist line names no explicit back. The file
         is stored next to the front image under ``<front key>_back.png``.
         """
-        key = f"{_game_key(tcg, name, art)}_back"
-        if strategy.image_tag:
-            key = f"{key}_{strategy.image_tag}"
+        key = self.cache_key(tcg, name, art, automatic_back=True)
         if key in unique:
             return unique[key]
         image_path = images_dir / f"{key}.png"
