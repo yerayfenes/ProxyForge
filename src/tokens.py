@@ -12,25 +12,20 @@ from .strategies.mtg import _printing_target
 
 STANDARD_TOKENS = ("Treasure", "Food", "Clue", "Blood", "Map", "Powerstone",
                    "Gold", "Incubator", "Junk", "Copy")
-NUMBERS = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4,
-           "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10}
+def reserve_for_sources(count: int) -> int:
+    """Small physical reserve: count generator copies, not potential triggers."""
+    if count <= 2:
+        return 1
+    if count <= 4:
+        return 3
+    if count <= 7:
+        return 4
+    return 5
 
 
 def estimate_copies(text: str, quantity: int, token_name: str) -> int:
-    """Practical reserve, not a maximum; X, loops and doublers are unbounded."""
-    text = text.lower()
-    name = token_name.lower().split(" // ")[0]
-    clauses = [s for s in re.split(r"[.\n]", text) if "token" in s and "creat" in s]
-    relevant = [s for s in clauses if name in s] or clauses
-    amount = 1
-    for clause in relevant:
-        for word in re.findall(r"\bcreate\s+(a|an|one|two|three|four|five|six|seven|eight|nine|ten|\d+|x)\b", clause):
-            amount = max(amount, 6 if word == "x" else int(word) if word.isdigit() else NUMBERS[word])
-        if re.search(r"for each|that many|twice|double|number of|\bx\b", clause):
-            amount = max(amount, 6)
-    if re.search(r"whenever|at the beginning|each time|\bcreate\b.*\bfor each\b|\{t\}:|\}:.*create", text):
-        amount = max(4, amount * 2)
-    return min(30, max(1, amount * quantity))
+    """Compatibility helper for a single source; effects never multiply stock."""
+    return reserve_for_sources(quantity)
 
 
 class ScryfallTokens:
@@ -73,8 +68,9 @@ def _reference(card):
 def discover_tokens(cards, client=None):
     """Return recommended double-sided token entries plus review warnings.
 
-    Each estimate is reserved as a front; bonus reverse faces do not reduce
-    the number of copies available simultaneously. Real double-faced tokens
+    Each small reserve is counted as a front; bonus reverse faces do not reduce
+    the number of copies available simultaneously. Count each generator once
+    per rules-equivalent token type, even if it links several printings. Real double-faced tokens
     use their own reverse. Different token types with the same name are
     distinguished by their rules and stats.
     """
@@ -90,21 +86,21 @@ def discover_tokens(cards, client=None):
     data, missing = client.collection(list(identifiers.values()))
     if missing:
         warnings.append(f"Scryfall no encontró {len(missing)} cartas para analizar tokens.")
-    parts = defaultdict(int)
-    fallback = defaultdict(int)
-    doubler = False
+    parts = defaultdict(set)
+    fallback = defaultdict(set)
+    source_counts = {}
     for card in data:
         key = (card.get("set", "").lower(), str(card.get("collector_number", "")).lower())
         quantity = quantities.get(key, quantities.get((card.get("name", "").casefold(),), 1))
         text = " ".join([card.get("oracle_text") or ""] +
                         [f.get("oracle_text") or "" for f in (card.get("card_faces") or [])])
-        if re.search(r"twice that many tokens|double the number of tokens|twice as many tokens", text, re.I):
-            doubler = True
+        source = card.get("id") or key
+        source_counts[source] = quantity
         linked = [p for p in (card.get("all_parts") or []) if p.get("component") == "token" or
                   "emblem" in p.get("type_line", "").lower()]
         for part in linked:
             if part.get("id") and part["id"] != card.get("id"):
-                parts[part["id"]] += estimate_copies(text, quantity, part.get("name", ""))
+                parts[part["id"]].add(source)
         if re.search(r"create.*(?:copy|copies) .*token|create.*token.*cop(?:y|ies)", text, re.I):
             warnings.append(f"{card.get('name')}: fichas de copia variables; revisa si necesitas comodines.")
         if not linked and re.search(r"creat[^.\n]*token", text, re.I):
@@ -117,9 +113,9 @@ def discover_tokens(cards, client=None):
             if re.search(r"creat[^.\n]*\b" + name + r"\b[^.\n]*token", text, re.I) or (
                 name == "Copy" and re.search(r"creat[^.\n]*token[^.\n]*cop(?:y|ies)", text, re.I)
             ):
-                fallback[name] += estimate_copies(text, quantity, name)
+                fallback[name].add(source)
     tokens, missing_tokens = client.collection([{"id": identifier} for identifier in parts]) if parts else ([], [])
-    for name, quantity in fallback.items():
+    for name, sources in fallback.items():
         try:
             response = client.request("GET", "/cards/search", params={
                 "q": f't:token !"{name}"', "unique": "prints", "order": "released", "dir": "desc"
@@ -127,7 +123,7 @@ def discover_tokens(cards, client=None):
             token = next(c for c in response["data"] if c.get("set") and c.get("collector_number") is not None)
             if token["id"] not in parts:
                 tokens.append(token)
-            parts[token["id"]] += quantity
+            parts[token["id"]].update(sources)
         except (requests.RequestException, KeyError, StopIteration, AttributeError):
             warnings.append(f"No se encontró una ficha oficial de {name}; añade una manualmente.")
     if not tokens:
@@ -140,15 +136,22 @@ def discover_tokens(cards, client=None):
             continue
         signature = _signature(card)
         if signature not in unique:
-            unique[signature] = [card, 0]
-        unique[signature][1] += parts[card["id"]] * (2 if doubler else 1)
+            unique[signature] = [card, set()]
+        unique[signature][1].update(parts[card["id"]])
+    def reserve(card, sources):
+        # Reference aids and emblems need only one physical copy by default.
+        kind = (card.get("type_line") or "").casefold()
+        if "emblem" in kind or kind.strip() in ("card", "dungeon") or card.get("name", "").split(" // ")[0] == "The Ring":
+            return 1
+        return reserve_for_sources(sum(source_counts[source] for source in sources))
+
     result = []
-    singles = [(card, min(30, qty)) for card, qty in unique.values()
+    singles = [(card, reserve(card, sources)) for card, sources in unique.values()
                if card.get("layout") != "double_faced_token"]
-    for card, qty in unique.values():
+    for card, sources in unique.values():
         if card.get("layout") == "double_faced_token":
             # Official two-face print: Scryfall guarantees the actual reverse.
-            result.append(DeckCard(name=_reference(card), quantity=min(30, qty),
+            result.append(DeckCard(name=_reference(card), quantity=reserve(card, sources),
                                    art=f"scryfall:{card['set']}:{card['collector_number']}", requires_back=True))
     for i, (card, qty) in enumerate(singles):
         other = singles[(i + 1) % len(singles)][0]
