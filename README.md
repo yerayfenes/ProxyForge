@@ -23,6 +23,10 @@ docker compose up --build
 
 Docker exposes the local web app only on 127.0.0.1:8501. This is a trusted local-user application, not a public hosted service.
 
+## Automatic token quantities
+
+The automatic reserve is intentionally small: 1–2 generator copies → 1 token, 3–4 → 3, 5–7 → 4, and 8 or more → 5. Repeated triggers, variable amounts and doublers do not multiply this stock. Equivalent token printings share a reserve; emblems and reference aids default to one. Quantities remain manually editable. In an existing deck's Fichas tab, **Reducir fichas a cantidades recomendadas** reduces matching references only, preserving art, backs and exclusions; unmatched tokens are not changed. Custom token projects are unaffected.
+
 ## Import performance
 
 The local app resolves unique missing faces with up to 12 concurrent I/O workers (set `PROXYFORGE_WORKERS` to 1–32 in your shell or Docker Compose `.env`). Existing named artwork is reused across decks. Scryfall collection metadata is batched in groups of up to 75; MPC metadata uses its existing batch endpoints. Scryfall's request starts are paced at 0.2 s, MPC retains its existing pacing and backoff. Workers use separate HTTP sessions; project and image-bank writes remain sequential.
