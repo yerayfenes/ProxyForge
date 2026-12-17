@@ -55,9 +55,9 @@ def test_soriano_geometry_and_duplex_order(tmp_path, monkeypatch):
     placed = []
     original = exporter._card_ops
 
-    def track(writer, geometry, image, col, row, tone):
+    def track(writer, geometry, image, col, row, tone, image_geometry=None):
         placed.append((image, col, row))
-        return original(writer, geometry, image, col, row, tone)
+        return original(writer, geometry, image, col, row, tone, image_geometry)
 
     monkeypatch.setattr(exporter, "_card_ops", track)
     item = ResolvedCard(card=DeckCard(quantity=10, name="Bolt"), front_path=CARD_PNG)
