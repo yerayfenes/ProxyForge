@@ -13,7 +13,7 @@ from uuid import uuid4
 from PIL import Image, ImageDraw, ImageFont
 
 from .exporter import Exporter, estimate_print_dpi
-from .models import DeckCard
+from .models import ArtOption, DeckCard
 from .moxfield import import_deck_url
 from .parser import parse_deck_text
 from .projects import Project, ProjectStore, combine_projects
@@ -49,6 +49,11 @@ class Soriano:
             draw.text((744, 960), "PLAYTEST", font=font, anchor="mm", fill="#e5d5b5")
             draw.text((744, 1120), "PROXY", font=font, anchor="mm", fill="#e5d5b5")
             image.save(self.default)
+        self.catalog_path = self.output / "art_catalog.json"
+        try:
+            self.catalog = json.loads(self.catalog_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            self.catalog = {}
         self.migrate_images()
 
     def migrate_images(self):
@@ -104,6 +109,7 @@ class Soriano:
                 "token": i >= p.token_start, "excluded": i in p.excluded_tokens,
                 "requires_back": card.requires_back, "back_name": card.back_name,
                 "art": card.art, "front": bool(front), "back": bool(back),
+                "back_art": card.back_art, "versions": len(self.catalog[card.name]) if card.name in self.catalog else None,
                 "dpi": estimate_print_dpi(item.front_path) if front else None,
             })
         return dict(self.summary(p), source=p.source_url, warnings=p.token_warnings,
@@ -185,7 +191,36 @@ class Soriano:
             else:
                 p.excluded_tokens.discard(i)
                 card = card.model_copy(update={"quantity": qty})
-        if "art" in data or "image" in data:
+        if "image" in data:
+            face = data.get("face", "front")
+            if face not in ("front", "back"):
+                raise ValueError("Cara no válida.")
+            # A missing image can be supplied independently of the other face.
+            # Verify physical layout before allowing a common reverse.
+            verify = getattr(self.strategy, "soriano_faces", None)
+            if verify:
+                checked = verify(card)
+                if checked is None:
+                    raise ValueError("No se pudo verificar el tipo de carta. Reintenta la búsqueda.")
+                card = checked
+            if card.requires_back and not data.get("confirm_official"):
+                raise ValueError("Confirma que la imagen corresponde a la cara oficial de esta edición.")
+            if face == "back" and not (card.requires_back or card.back_name):
+                raise ValueError("Esta carta usa el reverso común del proyecto.")
+            marker = "file:" + self.save_image(data["image"])
+            source = self.images / marker[5:]
+            target = self.cache / (self.exporter.cache_key(card.tcg, card.name, marker) + ".png")
+            if not target.is_file():
+                shutil.copyfile(source, target)
+            if face == "front":
+                if not card.requires_back:
+                    card = card.model_copy(update={"art": marker})
+                item = item.model_copy(update={"card": card, "front_path": target})
+            else:
+                if not card.requires_back:
+                    card = card.model_copy(update={"back_art": marker})
+                item = item.model_copy(update={"card": card, "back_path": target})
+        elif "art" in data:
             if card.requires_back:
                 raise ValueError("Las dos caras oficiales deben conservar su impresión.")
             art = ("file:" + self.save_image(data["image"])) if "image" in data else data["art"]
@@ -194,11 +229,18 @@ class Soriano:
             # Arbitrary local path markers must never be accepted from the web.
             if art and art.startswith("file:") and art[5:] not in self.backs():
                 raise ValueError("Imagen local no válida.")
-            candidate = card.model_copy(update={"art": art})
+            face = data.get("face", "front")
+            if face not in ("front", "back") or (face == "back" and not card.back_name):
+                raise ValueError("Cara no válida.")
+            candidate = card.model_copy(update={"back_art" if face == "back" else "art": art})
             updated = self.exporter.resolve_images(p.id, [candidate])[0]
-            if updated.front_path is None or ((updated.card.requires_back or updated.card.back_name)
-                                             and updated.back_path is None):
+            if (face == "front" and updated.front_path is None) or (face == "back" and updated.back_path is None):
                 raise ValueError("No se pudo descargar ese arte; se mantiene el anterior.")
+            # Keep any already-downloaded opposite face when resolving this one fails.
+            if face == "front" and updated.back_path is None and not updated.card.requires_back:
+                updated = updated.model_copy(update={"back_path": item.back_path})
+            if face == "back" and updated.front_path is None:
+                updated = updated.model_copy(update={"front_path": item.front_path})
             item = updated
         else:
             item = item.model_copy(update={"card": card})
@@ -211,7 +253,11 @@ class Soriano:
             if (not item.front_path or not item.front_path.is_file()
                 or ((item.card.requires_back or item.card.back_name)
                     and (not item.back_path or not item.back_path.is_file()))):
-                p.resolved[i] = self.exporter.resolve_images(p.id, [item.card])[0]
+                updated = self.exporter.resolve_images(p.id, [item.card])[0]
+                p.resolved[i] = updated.model_copy(update={
+                    "front_path": item.front_path if item.front_path and item.front_path.is_file() else updated.front_path,
+                    "back_path": item.back_path if item.back_path and item.back_path.is_file() else updated.back_path,
+                })
         self.store.save(p)
         return p
 
@@ -223,16 +269,62 @@ class Soriano:
         self.store.save(p)
         return p
 
-    def art_options(self, p, i, query="", offset=0):
+    @staticmethod
+    def option_dpi(option):
+        match = re.search(r"(\d+)\s*DPI", option.label, re.I)
+        return int(match.group(1)) if match else 0
+
+    def lookup_arts(self, name, fresh=False):
+        if fresh or name not in self.catalog:
+            if fresh:
+                reset = getattr(self.strategy, "reset_art_search", None)
+                if reset:
+                    reset()
+            options = self.strategy.list_art_options(name)
+            options = sorted(options, key=self.option_dpi, reverse=True)
+            self.catalog[name] = [a.model_dump(mode="json") for a in options]
+            tmp = self.catalog_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.catalog, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(self.catalog_path)
+        return [ArtOption.model_validate(a) for a in self.catalog[name]]
+
+    def scan_card(self, p, i, fresh=False, best=False):
+        item = self.index(p, i)
+        card = item.card
+        options = self.lookup_arts(card.name, fresh)
+        # Discover both faces of paired ordinary tokens, too.
+        if card.back_name and not card.requires_back:
+            self.lookup_arts(card.back_name, fresh)
+        if best and not card.requires_back and not (card.art or "").startswith("file:"):
+            current_dpi = estimate_print_dpi(item.front_path) if item.front_path and item.front_path.is_file() else 0
+            for option in options:
+                if item.front_path and item.front_path.is_file() and self.option_dpi(option) <= (current_dpi or 0):
+                    break
+                try:
+                    candidate = self.change_card(p, i, {"art": option.value})
+                    new = candidate.resolved[i]
+                    if not new.front_path:
+                        continue
+                    break
+                except ValueError:
+                    continue
+        return p
+
+    def art_options(self, p, i, query="", offset=0, face="front", fresh=False):
         card = self.index(p, i).card
+        if face not in ("front", "back"):
+            raise ValueError("Cara no válida.")
         if card.requires_back:
-            raise ValueError("Esta carta conserva las dos caras oficiales.")
+            return {"total": 0, "options": []}
+        name = card.back_name if face == "back" else card.name
+        if not name:
+            raise ValueError("Esta carta usa el reverso común.")
         words = query.casefold().split()
-        options = [a for a in self.strategy.list_art_options(card.name)
+        options = [a for a in self.lookup_arts(name, fresh)
                    if all(w in (a.label + " " + a.keywords).casefold() for w in words)]
         offset = max(0, int(offset))
         return {"total": len(options), "options": [
-            a.model_dump(mode="json") for a in options[offset:offset+48]]}
+            dict(a.model_dump(mode="json"), dpi=self.option_dpi(a)) for a in options[offset:offset+48]]}
 
     def order(self, ids):
         projects = [self.get(pid) for pid in dict.fromkeys(ids)]
