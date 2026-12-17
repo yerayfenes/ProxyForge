@@ -148,6 +148,9 @@ def handler_for(app):
                         return
                     elif parts[3:] == ["retry"]:
                         p = app.retry(p)
+                    elif parts[3:] == ["scan-batch"]:
+                        self.json(app.scan_batch(p, data["indexes"], fresh=bool(data.get("fresh")), best=bool(data.get("best")), reset=bool(data.get("reset"))))
+                        return
                     elif len(parts) == 5 and parts[3] == "scan":
                         p = app.scan_card(p, int(parts[4]), fresh=bool(data.get("fresh")), best=bool(data.get("best")))
                     elif parts[3:] == ["custom-tokens"]:
