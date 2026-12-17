@@ -157,6 +157,11 @@ def handler_for(app):
                     elif len(parts) == 5 and parts[3] == "art-style":
                         self.json(app.set_art_style(p, int(parts[4]), data["art"], data.get("face", "front")))
                         return
+                    elif parts[3:] == ["replace-style"]:
+                        if data.get("confirm") is not True:
+                            raise ValueError("Confirma la sustitución de artes existentes.")
+                        self.json(app.replace_style_batch(p, data["indexes"], allow_similar=data.get("allow_similar") is True))
+                        return
                     elif parts[3:] == ["scan-batch"]:
                         self.json(app.scan_batch(p, data["indexes"], fresh=bool(data.get("fresh")), best=bool(data.get("best")), reset=bool(data.get("reset"))))
                         return
