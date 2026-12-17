@@ -23,6 +23,12 @@ docker compose up --build
 
 Docker exposes the local web app only on 127.0.0.1:8501. This is a trusted local-user application, not a public hosted service.
 
+## Import performance
+
+The local app resolves unique missing faces with up to 12 concurrent I/O workers (set `PROXYFORGE_WORKERS` to 1–32 in your shell or Docker Compose `.env`). Existing named artwork is reused across decks. Scryfall collection metadata is batched in groups of up to 75; MPC metadata uses its existing batch endpoints. Scryfall's request starts are paced at 0.2 s, MPC retains its existing pacing and backoff. Workers use separate HTTP sessions; project and image-bank writes remain sequential.
+
+The artwork gallery scan requests 24 references per batch, fetches galleries concurrently, reuses cached galleries across printings, and downloads higher-DPI candidates in parallel while preserving manual selections and official DFC pairs. Stop takes effect between batches. Console logs report reference counts, unique cache misses, worker count and elapsed time. Real performance depends on network bandwidth, source availability and API throttling; increasing workers does not override rate limits.
+
 ## Tests
 
 ```bash
