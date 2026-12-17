@@ -73,6 +73,7 @@ from typing import Any
 
 import requests
 
+from ..art_style import style_rank
 from ..models import ArtOption, DeckCard
 from .base import TCGStrategy
 
@@ -266,6 +267,33 @@ class MTGStrategy(TCGStrategy):
                         if edition and number and value.get("name"):
                             canonical = f"{value['name']} ({edition}) {number}"
                             self._card_cache[(_normalize(canonical), f"{edition}:{number}")] = value
+
+    def preferred_new_card(self, card, preference):
+        """Choose a new single-face image without honoring imported art edition.
+
+        Verify the original physical layout first. DFCs and explicit file
+        choices stay pinned, and token callers do not use this method.
+        """
+        checked = self.soriano_faces(card)
+        if checked is None or checked.requires_back or (card.art or "").startswith("file:"):
+            return card if checked is None else checked
+        clean = _parse_card_reference(card.name)[0]
+        options = [o for c in self._mpc_ranked_cards(clean)
+                   if not _is_mpc_stand_in(c) and (o := _mpc_art_option(c)) is not None]
+        if options:
+            best = max(options, key=lambda o: style_rank(o, preference))
+            if style_rank(best, preference)[:2] == (True, True):
+                return checked.model_copy(update={"art": best.value})
+        # Search English official alternatives, independently of imported set.
+        prints = self._search_all_prints(f'!"{clean}" lang:en')
+        candidates = [(o, c) for c in prints if _names_match(c, clean)
+                      and c.get("lang", "en") == "en"
+                      and (o := _art_option(c)) is not None]
+        if candidates:
+            option, data = max(candidates, key=lambda pair: style_rank(pair[0], preference))
+            self._card_cache[(_normalize(card.name), option.value)] = data
+            return checked.model_copy(update={"art": "scryfall:" + option.value})
+        return checked
 
     def prefetch_art_catalog(self, names):
         """Prime MPC's batched search and document cache for a gallery scan."""
@@ -1448,7 +1476,8 @@ def _mpc_art_option(card: dict[str, Any]) -> ArtOption | None:
     tags = card.get("tags")
     keywords = " ".join(str(tag) for tag in tags) if isinstance(tags, list) else ""
     return ArtOption(
-        value=f"{MPC_ART_PREFIX}{identifier}", label=label, image_url=image_url, keywords=keywords
+        value=f"{MPC_ART_PREFIX}{identifier}", label=label, image_url=image_url, keywords=keywords,
+        source=str(card.get("sourceName") or card.get("source") or "")
     )
 
 
@@ -1677,7 +1706,9 @@ def _art_option(card: dict[str, Any]) -> ArtOption | None:
     if card.get("flavor_name") and card.get("name"):
         # Alternate-name printing (e.g. SLD "Chaos Emerald"): show the real card.
         label += f" · {card['name']}"
-    keywords = " ".join(str(card.get(key) or "") for key in ("artist", "frame", "released_at"))
+    keywords = " ".join(str(card.get(key) or "") for key in ("artist", "frame", "released_at", "lang"))
+    if card.get("lang") not in (None, "en"):
+        keywords += " non-English"
     return ArtOption(value=value, label=label, image_url=image_url, keywords=keywords)
 
 
