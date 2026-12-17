@@ -40,6 +40,7 @@ from PIL import Image, ImageDraw, ImageFont
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from src.archidekt import import_archidekt
 from src.exporter import PRINT_DPI, Exporter, estimate_print_dpi, sheet_pdf_name
 from src.main import _STRATEGY_REGISTRY, _make_strategy
 from src.models import ArtOption, DeckCard, ResolvedCard
@@ -355,6 +356,7 @@ def _get_exporter(
         foil_tone=foil_tone,
         default_back=card_back,
         merge_faces=bool(st.session_state.get("merge-faces", False)),
+        soriano=st.session_state.get("print-preset") == "Soriano",
         strategy_factory=lambda tcg: _get_strategy(ctx, tcg),
     )
 
@@ -706,6 +708,13 @@ def _render_sidebar() -> tuple[_Context, int | None, ToneAdjustment | None, Path
                 "Las imágenes de MPC Autofill (inglés) solo se usan si eliges su arte a mano."
             ),
         )
+        preset = st.selectbox(
+            "Formato de impresión", ("Estándar", "Soriano"), key="print-preset",
+            help="Soriano: A4, 63 × 88 mm, sangrado 2 mm, separación 5 mm y páginas alternas.",
+        )
+        if preset == "Soriano":
+            st.caption("PDF a doble cara: sube un reverso común. Las cartas de dos caras conservan su propio reverso.")
+            st.caption("Imágenes en color original (no conversión CMYK automática).")
         st.checkbox(
             "📑 Reversos en el mismo PDF",
             key="merge-faces",
@@ -811,6 +820,15 @@ def _render_deck_input(ctx: _Context) -> None:
         default_name = DEFAULT_DECK_NAME
     deck_name = _clean_deck_name(st.text_input("Nombre del mazo", default_name))
 
+    archidekt_url = st.text_input(
+        "URL o ID de Archidekt",
+        placeholder="https://archidekt.com/decks/29377381/manaburn",
+        help="Si indicas una URL pública, se usa en lugar del TXT. Conserva edición y número de coleccionista.",
+    )
+    preserve_foil = False
+    if archidekt_url.strip():
+        preserve_foil = st.checkbox("Conservar acabado foil de Archidekt", value=False)
+        st.caption("Se importan las cartas del mazo, incluido el comandante; no el sideboard ni el maybeboard.")
     search_col, empty_col = st.columns(2)
     if empty_col.button(
         "➕ Empezar sin decklist",
@@ -820,9 +838,19 @@ def _render_deck_input(ctx: _Context) -> None:
         _start_empty_deck(ctx, deck_name)
         return
     if not search_col.button(
-        "🔍 Buscar imágenes", type="primary", disabled=not text.strip(), width="stretch"
+        "🔍 Buscar imágenes", type="primary", disabled=not (text.strip() or archidekt_url.strip()), width="stretch"
     ):
         return
+    if archidekt_url.strip():
+        try:
+            with st.spinner("Importando Archidekt…"):
+                imported_name, text = import_archidekt(archidekt_url, preserve_foil)
+            if deck_name == _clean_deck_name(default_name):
+                deck_name = _clean_deck_name(imported_name)
+            ctx = ctx._replace(tcg="mtg")
+        except ValueError as exc:
+            st.error(str(exc))
+            return
     try:
         cards = parse_deck_text(text)
     except ValueError as exc:
@@ -1402,7 +1430,8 @@ def _render_preview(
                     "Cada anverso está delante y su reverso detrás, con el mismo número "
                     "de pareja. Pasa el ratón por encima para traer el reverso delante."
                 )
-            _render_downloads(group.pdf_names(deck_name))
+            if st.session_state.get("print-preset") != "Soriano":
+                _render_downloads(group.pdf_names(deck_name))
             dual = group.dual or any(item.back_path is not None for _, item in entries)
             _render_card_grid(entries, ctx, deck_name, dual=dual)
 
@@ -1593,7 +1622,14 @@ def _render_pdf_actions(
     ctx: _Context = st.session_state.context
     deck_name: str = st.session_state.deck_name
 
-    if card_back is not None:
+    soriano = st.session_state.get("print-preset") == "Soriano"
+    settings = (soriano, dpi, foil_tone, card_back, st.session_state.get("merge-faces", False))
+    if st.session_state.get("pdf-settings") != settings:
+        st.session_state.pdfs = []
+        st.session_state["pdf-settings"] = settings
+    if soriano:
+        st.caption("Soriano: anversos en páginas impares y reversos en pares. No se omiten cartas con imágenes faltantes.")
+    if card_back is not None and not soriano:
         st.caption(
             "🂠 Reverso común activo: las cartas sin reverso propio (salvo «Solo anverso») "
             "se imprimirán en los PDFs front_/back_ con ese reverso."
@@ -1611,6 +1647,8 @@ def _render_pdf_actions(
 
     generated: list[Path] = st.session_state.get("pdfs", [])
     if generated:
+        if soriano:
+            _render_downloads([p.name for p in generated if p.suffix == ".pdf"])
         zip_col.download_button(
             f"📦 Descargar todo ({len(generated)} ficheros, .zip)",
             data=functools.partial(_zip_files, list(generated)),
@@ -1621,7 +1659,7 @@ def _render_pdf_actions(
         )
         st.success(
             f"PDFs y decklist generados en `{generated[0].parent}`. "
-            "Descárgalos desde cada pestaña o todos juntos."
+            "Descárgalos individualmente o todos juntos."
         )
 
 
