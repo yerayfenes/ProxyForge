@@ -10,6 +10,8 @@ import requests
 from .models import DeckCard
 from .strategies.mtg import _printing_target
 
+STANDARD_TOKENS = ("Treasure", "Food", "Clue", "Blood", "Map", "Powerstone",
+                   "Gold", "Incubator", "Junk", "Copy")
 NUMBERS = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4,
            "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10}
 
@@ -89,11 +91,15 @@ def discover_tokens(cards, client=None):
     if missing:
         warnings.append(f"Scryfall no encontró {len(missing)} cartas para analizar tokens.")
     parts = defaultdict(int)
+    fallback = defaultdict(int)
+    doubler = False
     for card in data:
         key = (card.get("set", "").lower(), str(card.get("collector_number", "")).lower())
         quantity = quantities.get(key, quantities.get((card.get("name", "").casefold(),), 1))
         text = " ".join([card.get("oracle_text") or ""] +
                         [f.get("oracle_text") or "" for f in (card.get("card_faces") or [])])
+        if re.search(r"twice that many tokens|double the number of tokens|twice as many tokens", text, re.I):
+            doubler = True
         linked = [p for p in (card.get("all_parts") or []) if p.get("component") == "token" or
                   "emblem" in p.get("type_line", "").lower()]
         for part in linked:
@@ -103,9 +109,29 @@ def discover_tokens(cards, client=None):
             warnings.append(f"{card.get('name')}: fichas de copia variables; revisa si necesitas comodines.")
         if not linked and re.search(r"creat[^.\n]*token", text, re.I):
             warnings.append(f"{card.get('name')}: crea fichas sin relación identificada; revisa manualmente.")
-    if not parts:
-        return [], warnings
-    tokens, missing_tokens = client.collection([{"id": identifier} for identifier in parts])
+        # Fallback for common named tokens when the related-card metadata is incomplete.
+        linked_names = " ".join(p.get("name", "") for p in linked).lower()
+        for name in STANDARD_TOKENS:
+            if name.lower() in linked_names:
+                continue
+            if re.search(r"creat[^.\n]*\b" + name + r"\b[^.\n]*token", text, re.I) or (
+                name == "Copy" and re.search(r"creat[^.\n]*token[^.\n]*cop(?:y|ies)", text, re.I)
+            ):
+                fallback[name] += estimate_copies(text, quantity, name)
+    tokens, missing_tokens = client.collection([{"id": identifier} for identifier in parts]) if parts else ([], [])
+    for name, quantity in fallback.items():
+        try:
+            response = client.request("GET", "/cards/search", params={
+                "q": f't:token !"{name}"', "unique": "prints", "order": "released", "dir": "desc"
+            })
+            token = next(c for c in response["data"] if c.get("set") and c.get("collector_number") is not None)
+            if token["id"] not in parts:
+                tokens.append(token)
+            parts[token["id"]] += quantity
+        except (requests.RequestException, KeyError, StopIteration, AttributeError):
+            warnings.append(f"No se encontró una ficha oficial de {name}; añade una manualmente.")
+    if not tokens:
+        return [], list(dict.fromkeys(warnings))
     if missing_tokens:
         warnings.append(f"No se encontraron {len(missing_tokens)} fichas relacionadas.")
     unique = {}
@@ -115,7 +141,7 @@ def discover_tokens(cards, client=None):
         signature = _signature(card)
         if signature not in unique:
             unique[signature] = [card, 0]
-        unique[signature][1] += parts[card["id"]]
+        unique[signature][1] += parts[card["id"]] * (2 if doubler else 1)
     result = []
     singles = [(card, min(30, qty)) for card, qty in unique.values()
                if card.get("layout") != "double_faced_token"]
