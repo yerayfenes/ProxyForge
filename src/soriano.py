@@ -215,6 +215,15 @@ class Soriano:
             paths.add(p.common_back.resolve())
             for item in p.resolved:
                 paths.update(path.resolve() for path in (item.front_path, item.back_path) if path)
+        # Archived custom projects may still own unique uploaded artwork.
+        for path in (self.output / "deleted-projects").glob("*.json"):
+            try:
+                p = Project.model_validate_json(path.read_text(encoding="utf-8"))
+                paths.add(p.common_back.resolve())
+                for item in p.resolved:
+                    paths.update(face.resolve() for face in (item.front_path, item.back_path) if face)
+            except (OSError, ValueError):
+                logging.warning("Could not read archived project %s", path)
         for entry in self.selections.values():
             paths.update(Path(entry[field]).resolve() for field in ("path", "back_path") if entry.get(field))
         return paths
@@ -359,6 +368,13 @@ class Soriano:
         if not path.is_file():
             raise ValueError("Proyecto no encontrado.")
         return Project.model_validate_json(path.read_text(encoding="utf-8"))
+
+    def remove_project(self, pid):
+        project = self.get(pid)
+        self.store.remove(project)
+        # The artwork bank is deliberately independent of the project library.
+        # Do not remove any images, reverses or existing print orders here.
+        return {"id": pid, "removed": True}
 
     def summary(self, p):
         return {"id": p.id, "name": p.name, "kind": p.kind, "cards": p.card_count(), "tokens": p.token_count()}
