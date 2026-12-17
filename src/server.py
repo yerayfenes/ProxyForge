@@ -76,6 +76,8 @@ def handler_for(app):
                     self.file(STATIC / ("index.html" if url.path == "/" else parts[0]))
                 elif parts == ["api", "projects"]:
                     self.json([app.summary(p) for p in app.store.list()])
+                elif parts == ["api", "art-style"]:
+                    self.json(app.art_style)
                 elif parts == ["api", "backs"]:
                     self.json(app.backs())
                 elif len(parts) == 3 and parts[:2] == ["api", "projects"]:
@@ -152,6 +154,9 @@ def handler_for(app):
                         return
                     elif parts[3:] == ["retry"]:
                         p = app.retry(p)
+                    elif len(parts) == 5 and parts[3] == "art-style":
+                        self.json(app.set_art_style(p, int(parts[4]), data["art"], data.get("face", "front")))
+                        return
                     elif parts[3:] == ["scan-batch"]:
                         self.json(app.scan_batch(p, data["indexes"], fresh=bool(data.get("fresh")), best=bool(data.get("best")), reset=bool(data.get("reset"))))
                         return
