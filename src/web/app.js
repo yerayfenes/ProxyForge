@@ -1,7 +1,7 @@
 "use strict";
 const $ = id => document.getElementById(id);
 let projects = [], selected = new Set(), current = null, showTokens = false;
-let artIndex = null, artOffset = 0, busy = false;
+let artIndex = null, artFace = "front", artOffset = 0, busy = false, missingOnly = false, stopScan = false, bestOption = null;
 
 function el(tag, text, cls) {
   const node = document.createElement(tag);
@@ -23,11 +23,11 @@ function status(text, error=false) {
 async function run(fn, message="Procesando…") {
   if (busy) return;
   busy = true;
-  const buttons = [...document.querySelectorAll("button:not(:disabled)")];
+  const buttons = [...document.querySelectorAll("button:not(:disabled)")].filter(b=>b.id!=="scan-stop" && b.id!=="close-art");
   buttons.forEach(b => b.disabled = true);
   status(message);
   try { await fn(); status(""); }
-  catch(e) { status(e.message, true); }
+  catch(e) { status(e.message, true); if ($("art-dialog").open) $("art-status").textContent=e.message; }
   finally { busy = false; buttons.forEach(b => b.disabled = false); }
 }
 function invalidate() { $("download").hidden = true; $("download").removeAttribute("href"); }
@@ -57,7 +57,7 @@ async function refresh() {
   drawProjects();
 }
 async function openProject(id) {
-  current=await api("/api/projects/"+id); showTokens=false;
+  current=await api("/api/projects/"+id); showTokens=false; missingOnly=false; $("card-filter").value=""; $("quality-filter").value="all";
   await drawDetail(); drawProjects();
 }
 async function drawDetail() {
@@ -76,58 +76,111 @@ async function drawDetail() {
   drawCards();
 }
 function drawCards() {
-  $("deck-tab").classList.toggle("active",!showTokens);
-  $("token-tab").classList.toggle("active",showTokens);
-  $("manual").hidden=!showTokens;
+  $("deck-tab").classList.toggle("active",!showTokens&&!missingOnly);
+  $("token-tab").classList.toggle("active",showTokens&&!missingOnly);
+  $("missing-tab").classList.toggle("active",missingOnly);
+  $("manual").hidden=!showTokens||missingOnly;
+  const active=current.entries.filter(c=>!c.excluded);
+  const missing=active.filter(isMissing).length;
+  $("missing-tab").textContent="Faltantes ("+missing+")";
+  $("art-summary").textContent=active.filter(c=>c.versions!==null).length+"/"+active.length+" referencias analizadas · "+missing+" pendientes";
   $("cards").replaceChildren();
   const id=current.id;
-  for(const c of current.entries.filter(x=>x.token===showTokens)){
-    const box=el("div",undefined,"card"), faces=el("div",undefined,"faces");
+  const query=$("card-filter").value.toLocaleLowerCase(), quality=$("quality-filter").value;
+  const visible=current.entries.filter(x=>(missingOnly ? (!x.excluded && isMissing(x)) : x.token===showTokens) && x.name.toLocaleLowerCase().includes(query) && (quality==="all" || (quality==="low" && (x.dpi||0)<600) || (quality==="unscanned" && x.versions===null)));
+  if(!visible.length) $("cards").append(el("p",missingOnly?"No hay imágenes pendientes con estos filtros.":"No hay cartas con estos filtros.","empty-state"));
+  for(const c of visible){
+    const box=el("div",undefined,"card"+(isMissing(c)?" missing":"")), faces=el("div",undefined,"faces");
     for(const face of ["front","back"]){
-      if(c[face]) {const img=el("img");img.loading="lazy";img.alt=c.name+" "+face;img.src="/api/projects/"+id+"/image/"+c.index+"/"+face+"?v="+encodeURIComponent(c.art||"");faces.append(img);}
+      if(face==="back"&&!c.back&&!c.requires_back&&!c.back_name) continue;
+      if(c[face]) {const img=el("img");img.loading="lazy";img.alt=c.name+" "+face;img.src="/api/projects/"+id+"/image/"+c.index+"/"+face+"?v="+encodeURIComponent((face==="back"?c.back_art:c.art)||"")+"-"+imageRevision;faces.append(img);}
+      else {const placeholder=el("button",face==="front"?"Subir anverso":"Subir reverso","missing-face");placeholder.onclick=()=>run(()=>openArts(c.index,face,false),"Abriendo carta…");faces.append(placeholder);}
     }
     box.append(faces,el("span",c.name,"name"));
     if(!c.front) box.append(el("small","Falta anverso","error"));
     if((c.requires_back||c.back_name)&&!c.back) box.append(el("small","Falta reverso","error"));
-    if(c.dpi) box.append(el("small",c.dpi+" DPI"));
+    if(c.dpi) box.append(el("span",c.dpi+" DPI","dpi "+(c.dpi>=600?"good":"low")));
+    box.append(el("small",c.versions===null?"Versiones sin consultar":c.versions+" versiones encontradas"));
     if(c.back_name) box.append(el("small","Reverso: "+c.back_name));
     const label=el("label","Copias");const input=el("input");input.type="number";input.min=c.token?"0":"1";input.max="999";input.value=c.excluded?0:c.quantity;
     input.onchange=()=>run(()=>changeCard(c.index,{quantity:Number(input.value)}),"Guardando cantidad…");
     label.append(input);box.append(label);
-    if(c.requires_back) box.append(el("small","Dos caras oficiales"));
-    else {const b=el("button","Elegir arte","secondary");b.onclick=()=>run(()=>openArts(c.index),"Buscando artes…");box.append(b);}
+    const b=el("button",c.requires_back?"Revisar caras oficiales":"Elegir arte","secondary");b.onclick=()=>run(()=>openArts(c.index,"front"),"Buscando artes…");box.append(b);
+    if(c.requires_back||c.back_name){const back=el("button","Revisar reverso","secondary");back.onclick=()=>run(()=>openArts(c.index,"back"),"Buscando reverso…");box.append(back);}
+    if(isMissing(c)){const manual=el("button","Subir imagen faltante");manual.onclick=()=>run(()=>openArts(c.index,c.front?"back":"front",false),"Abriendo carta…");box.append(manual);}
     $("cards").append(box);
   }
 }
+let imageRevision=0;
+function isMissing(c){return !c.front||((c.requires_back||c.back_name)&&!c.back);}
 async function update(path, data) {
   current=await api("/api/projects/"+current.id+path,data);
-  invalidate(); await refresh(); await drawDetail();
+  imageRevision++; invalidate(); await refresh(); await drawDetail();
 }
 async function changeCard(i,data){await update("/cards/"+i,data);}
 function encodeFile(file){
   return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result.split(",")[1]);reader.onerror=reject;reader.readAsDataURL(file);});
 }
-async function openArts(i){
-  artIndex=i; artOffset=0;$("query").value="";$("art-upload").value="";
-  $("art-dialog").showModal();await arts(false);
+async function openArts(i,face="front",search=true){
+  artIndex=i; artFace=face; artOffset=0; bestOption=null;
+  $("query").value="";$("art-upload").value="";$("official-confirm").checked=false;
+  const c=current.entries.find(x=>x.index===i);
+  $("art-title").textContent=(face==="back"?(c.back_name||c.name)+" · Reverso":c.name+" · Anverso");
+  $("official-confirm-wrap").hidden=!c.requires_back;
+  $("art-refresh").hidden=c.requires_back;
+  $("art-best").hidden=c.requires_back;
+  $("art-search").hidden=c.requires_back;
+  $("arts").replaceChildren();$("more").hidden=true;
+  $("art-status").textContent=c.requires_back?"Conserva las dos caras oficiales de la misma edición. Si falta una, puedes subirla manualmente.": "Puedes buscar versiones o subir una imagen propia.";
+  $("art-dialog").showModal();
+  if(search&&!c.requires_back)await arts(false);
 }
-async function arts(append){
-  if(!append){artOffset=0;$("arts").replaceChildren();}
-  const r=await api("/api/projects/"+current.id+"/arts/"+artIndex+"?q="+encodeURIComponent($("query").value)+"&offset="+artOffset);
+async function arts(append,fresh=false){
+  if(!append){artOffset=0;bestOption=null;$("arts").replaceChildren();}
+  $("art-status").textContent="Consultando MPC Autofill y Scryfall…";
+  const r=await api("/api/projects/"+current.id+"/arts/"+artIndex+"?q="+encodeURIComponent($("query").value)+"&offset="+artOffset+"&face="+artFace+"&fresh="+(fresh?"1":"0"));
+  if(!append)bestOption=r.options[0]||null;
+  $("art-status").textContent=r.total?r.total+" versiones · ordenadas por DPI":"Sin resultados. Puedes subir la imagen manualmente o buscar de nuevo.";
   for(const a of r.options){
     const box=el("div",undefined,"card"),img=el("img");img.loading="lazy";img.alt=a.label;img.referrerPolicy="no-referrer";
     if(/^https:\/\//.test(a.image_url))img.src=a.image_url;
-    const b=el("button","Usar arte");b.onclick=()=>run(async()=>{await changeCard(artIndex,{art:a.value});$("art-dialog").close();},"Descargando arte…");
+    const b=el("button","Usar arte");b.onclick=()=>run(async()=>{await changeCard(artIndex,{art:a.value,face:artFace});$("art-dialog").close();},"Descargando arte…");
     box.append(img,el("small",a.label),b);$("arts").append(box);
   }
   artOffset+=r.options.length;$("more").hidden=artOffset>=r.total;
+}
+async function scanProjects(ids,fresh,best){
+  stopScan=false;
+  $("scan-stop").hidden=false;$("scan-progress").hidden=false;
+  const targets=[];
+  for(const id of ids){const p=await api("/api/projects/"+id);for(const c of p.entries)if(!c.excluded)targets.push([id,p.name,c]);}
+  const bar=$("scan-progress");bar.max=Math.max(1,targets.length);bar.value=0;
+  let done=0,errors=0;
+  const refreshed=new Set();
+  try{
+    for(const [id,name,c] of targets){
+      if(stopScan)break;
+      $("scan-status").textContent=done+"/"+targets.length+" · "+name+" · "+c.name;
+      try{
+        const doFresh=fresh&&!refreshed.has(c.name);
+        await api("/api/projects/"+id+"/scan/"+c.index,{fresh:doFresh,best});
+        refreshed.add(c.name);
+      }catch(e){errors++;console.warn(c.name,e);}
+      done++;bar.value=done;
+    }
+  }finally{
+    $("scan-stop").hidden=true;
+    $("scan-status").textContent=(stopScan?"Búsqueda detenida":"Búsqueda terminada")+" · "+done+"/"+targets.length+" referencias"+(errors?" · "+errors+" errores":"");
+    imageRevision++;invalidate();await refresh();
+    if(current){current=await api("/api/projects/"+current.id);await drawDetail();}
+  }
 }
 $("import").onclick=()=>run(async()=>{
   const urls=$("urls").value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean);
   const r=await api("/api/import",{urls,text:$("decktext").value,name:$("name").value,tokens:$("tokens").checked});
   for(const p of r.projects)selected.add(p.id);
   invalidate();await refresh();
-  if(r.projects.length)await openProject(r.projects.at(-1).id);
+  if(r.projects.length){await openProject(r.projects.at(-1).id);if($("scan-import").checked)await scanProjects(r.projects.map(p=>p.id),false,$("best-import").checked);}
   if(r.errors.length)throw new Error(r.errors.join("\n"));
   $("urls").value="";$("decktext").value="";
 },"Importando mazos, fichas e imágenes…");
@@ -140,11 +193,19 @@ $("rename").onclick=()=>run(()=>update("",{name:$("project-name").value}),"Guard
 $("back").onchange=()=>run(()=>update("",{common_back:$("back").value}),"Guardando reverso…");
 $("upload").onchange=()=>run(async()=>{const f=$("upload").files[0];if(f)await update("",{image:await encodeFile(f)});$("upload").value="";},"Guardando reverso…");
 $("retry").onclick=()=>run(()=>update("/retry",{}),"Reintentando imágenes…");
-$("deck-tab").onclick=()=>{showTokens=false;drawCards();};
-$("token-tab").onclick=()=>{showTokens=true;drawCards();};
+$("deck-tab").onclick=()=>{showTokens=false;missingOnly=false;drawCards();};
+$("token-tab").onclick=()=>{showTokens=true;missingOnly=false;drawCards();};
+$("missing-tab").onclick=()=>{missingOnly=true;drawCards();};
+$("card-filter").oninput=()=>{if(current)drawCards();};
+$("quality-filter").onchange=()=>{if(current)drawCards();};
+$("scan-all").onclick=()=>run(()=>scanProjects([current.id],true,false),"Buscando todas las versiones…");
+$("best-all").onclick=()=>run(()=>scanProjects([current.id],false,true),"Seleccionando mayor DPI…");
+$("scan-stop").onclick=()=>{stopScan=true;};
 $("token-form").onsubmit=e=>{e.preventDefault();run(async()=>{await update("/tokens",{name:$("token-name").value,back:$("token-back").value,quantity:Number($("token-qty").value)});$("token-form").reset();},"Añadiendo ficha…");};
 $("close-art").onclick=()=>$("art-dialog").close();
 $("art-search").onsubmit=e=>{e.preventDefault();run(()=>arts(false),"Buscando artes…");};
 $("more").onclick=()=>run(()=>arts(true),"Buscando más artes…");
-$("art-upload").onchange=()=>run(async()=>{const f=$("art-upload").files[0];if(f){await changeCard(artIndex,{image:await encodeFile(f)});$("art-dialog").close();}},"Guardando imagen…");
+$("art-refresh").onclick=()=>run(()=>arts(false,true),"Buscando desde cero…");
+$("art-best").onclick=()=>run(async()=>{if(!bestOption)await arts(false);if(bestOption){await changeCard(artIndex,{art:bestOption.value,face:artFace});$("art-dialog").close();}},"Seleccionando mayor DPI…");
+$("art-upload").onchange=()=>run(async()=>{const f=$("art-upload").files[0];if(f){await changeCard(artIndex,{image:await encodeFile(f),face:artFace,confirm_official:$("official-confirm").checked});$("art-dialog").close();}},"Guardando imagen…");
 run(async()=>{await refresh();if(projects.length){selected.add(projects[0].id);await openProject(projects[0].id);}},"Cargando proyectos…");
