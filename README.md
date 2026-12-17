@@ -259,6 +259,27 @@ quick test prints). Set `PROXYFORGE_OUTPUT_DIR` to change the default output fol
 
 ---
 
+## 🃏 Magic · Soriano (default web interface)
+
+This fork's default Docker web UI is dedicated to Magic playtest proxies and Imprenta Soriano. Run:
+
+```bash
+docker compose up --build web
+# or locally:
+streamlit run src/soriano_app.py
+```
+
+Open http://localhost:8501, paste a public **Archidekt or Moxfield** deck link (or a text list), and click **Importar y buscar imágenes**. The selected set and collector number are preserved. Moxfield uses its public v3/v2 API, which can reject automated access; text export remains available.
+
+- **Mazo:** check original-printing MPC Autofill matches, with Scryfall fallback; change individual artwork if necessary.
+- **Fichas:** automatically find related token printings using Scryfall, plus common named-token fallbacks. Recommend quantities based on number of producers, copies, repeated triggers, variable amounts and token doublers. The initial reserve is capped at 30 per token type; change quantities (0 excludes), or add missing tokens manually. Real two-faced tokens preserve both official faces; other tokens receive an alternate token reverse, or the same token when no alternative exists. The front-side reserve is not reduced by pairing. These are estimates, not a game simulation; token creation can be unlimited, and unusual copy effects and incomplete related-card metadata need manual review.
+- **Reverso:** choose the built-in PLAYTEST PROXY back, upload a custom image or select a saved one. Real double-faced cards keep their own reverse.
+- **PDF:** fixed A4 layout, 63 × 88 mm trim, 2 mm bleed, 5 mm gutter and consistent crop marks; 9 cards per sheet, odd fronts and mirrored even backs. Transparent rounded corners are extended to the nearby edge; small white cutouts against dark borders are also repaired conservatively. Ambiguous baked-in corners may need manual art replacement. Original source resolution is retained. The app does not apply a digital rounding mask. Soriano performs physical rounding (default diameter 4 mm). Color is retained in its source space: confirm CMYK/profile requirements with the printer before ordering.
+
+The dedicated interface imports all cards onto one normal finish, including the tokens. No foil split or mixed-game controls. The original generic interface and CLI remain available for compatibility via `streamlit run src/app.py`.
+
+---
+
 ## 🖨️ Archidekt + Imprenta Soriano
 
 1. Open a public deck in Archidekt and select the specific printings you want.
