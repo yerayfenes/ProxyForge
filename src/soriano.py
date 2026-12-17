@@ -854,29 +854,33 @@ class Soriano:
                 if i >= p.token_start or card.requires_back or card.back_name or choice.get("manual") or (card.art or "").startswith("file:"):
                     continue
                 dpi = (estimate_print_dpi(item.front_path) or 0) if self.valid(item.front_path) else 0
-                options = self.catalog.get(self.lookup_name(card), [])
-                if not options:
-                    continue
-                option = ArtOption.model_validate(options[0])
-                if self.option_dpi(option) <= dpi:
-                    continue
-                candidates.setdefault(k, (i, dpi, card.model_copy(update={"art": option.value})))
+                options = [ArtOption.model_validate(v) for v in self.catalog.get(self.lookup_name(card), [])]
+                eligible = [o.value for o in options if self.option_dpi(o) > dpi]
+                if eligible:
+                    candidates.setdefault(k, (i, dpi, card, eligible))
 
         if candidates:
             previous = self.managed_paths()
-            values = list(candidates.values())
-            lookups = [self.lookup_card(card) for _, _, card in values]
-            prefetch = getattr(self.strategy, "prefetch_soriano_metadata", None)
-            if prefetch:
-                prefetch(lookups)
-            results = self.exporter.resolve_images(p.id, lookups, workers=self.workers)
-            for (i, dpi, card), result in zip(values, results):
-                if result.card.requires_back or not self.valid(result.front_path):
-                    continue
-                if (estimate_print_dpi(result.front_path) or 0) <= dpi:
-                    continue
-                item = result.model_copy(update={"card": self.restore_reference(card, result.card)})
-                self.publish(item, False, manual=False, replace=True)
+            pending = list(candidates.values())
+            # Work in rounds so an unavailable or inflated-DPI top result
+            # can fall back to the next ranked image, without serializing
+            # every other card or overriding a manual selection.
+            while pending:
+                lookups = [self.lookup_card(card.model_copy(update={"art": arts[0]}))
+                           for _, _, card, arts in pending]
+                prefetch = getattr(self.strategy, "prefetch_soriano_metadata", None)
+                if prefetch:
+                    prefetch(lookups)
+                results = self.exporter.resolve_images(p.id, lookups, workers=self.workers)
+                remaining = []
+                for (i, dpi, card, arts), result in zip(pending, results):
+                    if (not result.card.requires_back and self.valid(result.front_path)
+                            and (estimate_print_dpi(result.front_path) or 0) > dpi):
+                        item = result.model_copy(update={"card": self.restore_reference(card, result.card)})
+                        self.publish(item, False, manual=False, replace=True)
+                    elif len(arts) > 1:
+                        remaining.append((i, dpi, card, arts[1:]))
+                pending = remaining
             self.save_selections()
             self.apply_selections(p)
             self.store.save(p)
