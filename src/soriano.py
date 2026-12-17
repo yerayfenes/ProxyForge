@@ -1290,12 +1290,30 @@ class Soriano:
         entries = combine_projects(projects)
         # A named bank image may change without changing its path or art marker.
         # Include the bytes in the job identity so an old PDF cannot be reused.
-        digest = hashlib.sha256(json.dumps([p.model_dump(mode="json") for p in projects],
-                                            sort_keys=True).encode())
-        for path in sorted({path for item in entries for path in (item.front_path, item.back_path) if path}):
-            digest.update(hashlib.sha256(path.read_bytes()).digest())
+        started = time.monotonic()
+        # Version the rendering contract so legacy PDFs are never mistaken for
+        # a completed atomic export. Keep content hashes, even for replacements
+        # that preserve the filename, size or timestamp.
+        digest = hashlib.sha256(b"soriano-stream-v1\0")
+        digest.update(json.dumps([p.model_dump(mode="json") for p in projects],
+                                 sort_keys=True).encode())
+        images = sorted({path for item in entries for path in (item.front_path, item.back_path) if path})
+        def hash_image(path):
+            with path.open("rb") as source:
+                return hashlib.file_digest(source, "sha256").digest()
+        with ThreadPoolExecutor(max_workers=min(4, self.workers)) as pool:
+            for image_hash in pool.map(hash_image, images):
+                digest.update(image_hash)
         signature = digest.hexdigest()[:20]
         job = "pedido_" + signature
+        path = self.output / "mtg" / job / ("soriano_" + job + ".pdf")
+        if path.is_file():
+            with path.open("rb") as pdf:
+                if pdf.read(5) == b"%PDF-":
+                    pdf.seek(-6, os.SEEK_END)
+                    if pdf.read() == b"%%EOF\n":
+                        logging.info("Reusing completed PDF %s (%.2fs)", job, time.monotonic()-started)
+                        return path
         return self.exporter.render_pdfs(job, entries)[0]
 
     def order_path(self, job):
