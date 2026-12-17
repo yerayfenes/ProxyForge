@@ -1029,6 +1029,109 @@ class Soriano:
                      len(indexes), len(names), len(candidates), time.monotonic()-start)
         return {"scanned": len(indexes), "errors": errors}
 
+    def replace_style_batch(self, p, indexes, allow_similar=False):
+        """Explicitly replace existing ordinary-card art, never via import.
+
+        Keep the old image unless a matching candidate downloads successfully.
+        A preferred contributor is required unless the user permits other
+        contributors with the same frame. Physical pairs and uploads are excluded.
+        """
+        report = {"replaced": 0, "unchanged": 0, "no_match": 0, "failed": 0,
+                  "skipped": 0, "errors": []}
+        indexes = list(dict.fromkeys(indexes))
+        if len(indexes) > 100:
+            raise ValueError("Máximo 100 referencias por lote.")
+        eligible = {}
+        for i in indexes:
+            item = self.index(p, i)
+            card = item.card
+            key = name_key(card.name)
+            choice = self.selections.get(key, {})
+            if (p.kind != "deck" or i >= p.token_start or card.requires_back or card.back_name
+                    or choice.get("back_path") or not self.valid(item.front_path)
+                    or (card.art or "").startswith("file:")):
+                report["skipped"] += 1
+                continue
+            if key in eligible:
+                continue
+            eligible[key] = i
+        if not eligible:
+            return report
+        # Discover missing catalogs without changing images.
+        scan = self.scan_batch(p, list(eligible.values()), best=False)
+        report["errors"].extend(scan["errors"])
+        pending = []
+        for key, i in eligible.items():
+            item = p.resolved[i]
+            card = item.card
+            options = [ArtOption.model_validate(v) for v in self.catalog.get(self.lookup_name(card), [])]
+            options.sort(key=lambda o: style_rank(o, self.art_style), reverse=True)
+            matching = []
+            for option in options:
+                rank = style_rank(option, self.art_style)
+                if rank[:3] != (True, True, True):
+                    continue
+                if self.art_style.get("source") and not rank[3] and not allow_similar:
+                    continue
+                # A Scryfall candidate must use the official image rather
+                # than silently selecting a same-printing MPC alternative.
+                marker = option.value if option.value.startswith(("mpc:", "scryfall:")) else "scryfall:" + option.value
+                if marker == card.art or option.value == card.art:
+                    if not matching:
+                        report["unchanged"] += 1
+                    # Never fall back to a worse-ranked image than the current one.
+                    break
+                if marker not in matching:
+                    matching.append(marker)
+            if matching:
+                pending.append((key, card, matching))
+            elif not any(o.value == card.art or "scryfall:" + o.value == card.art
+                         for o in options if style_rank(o, self.art_style)[:3] == (True, True, True)
+                         and (not self.art_style.get("source") or style_rank(o, self.art_style)[3] or allow_similar)):
+                report["no_match"] += 1
+
+        previous = self.managed_paths()
+        while pending:
+            lookups = [self.lookup_card(card.model_copy(update={"art": arts[0]}))
+                       for _, card, arts in pending]
+            prefetch = getattr(self.strategy, "prefetch_soriano_metadata", None)
+            if prefetch:
+                prefetch(lookups)
+            # If an explicit MPC document vanished, do not allow its normal
+            # Scryfall fallback to masquerade as the preferred style.
+            available = getattr(self.strategy, "has_exact_art", None)
+            valid_indexes = [j for j, lookup in enumerate(lookups)
+                             if not available or available(lookup.art)]
+            results = dict(zip(valid_indexes, self.exporter.resolve_images(
+                p.id, [lookups[j] for j in valid_indexes], workers=self.workers))) if valid_indexes else {}
+            remaining = []
+            for j, (key, card, arts) in enumerate(pending):
+                result = results.get(j)
+                if (result is not None and not result.card.requires_back and not result.card.back_name
+                        and result.card.art == arts[0] and self.valid(result.front_path)):
+                    try:
+                        item = result.model_copy(update={"card": self.restore_reference(card, result.card)})
+                        self.publish(item, False, manual=True, replace=True)
+                        if self.selections.get(key, {}).get("art") != arts[0]:
+                            raise ValueError("No se pudo actualizar el banco.")
+                        report["replaced"] += 1
+                        continue
+                    except (OSError, ValueError) as exc:
+                        report["errors"].append(f"{card.name}: {exc}")
+                if len(arts) > 1:
+                    remaining.append((key, card, arts[1:]))
+                else:
+                    report["failed"] += 1
+                    report["errors"].append(f"{card.name}: no se pudo descargar un arte compatible; se conserva el anterior.")
+            pending = remaining
+        if report["replaced"]:
+            self.save_selections()
+            for other in self.store.list():
+                if self.apply_selections(other):
+                    self.store.save(other)
+        self.cleanup_bank(previous)
+        return report
+
     def scan_card(self, p, i, fresh=False, best=False):
         if p.kind == "custom_tokens":
             return p
