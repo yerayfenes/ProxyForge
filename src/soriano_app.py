@@ -146,24 +146,26 @@ def render_entries(indices, token=False):
             with col:
                 item = resolved[index]
                 card = item.card
-                if item.front_path and item.back_path:
+                has_front = item.front_path is not None and item.front_path.is_file()
+                has_back = item.back_path is not None and item.back_path.is_file()
+                if has_front and has_back:
                     front, reverse = st.columns(2)
                     front.image(_thumbnail_of(item.front_path), caption="Anverso")
                     reverse.image(_thumbnail_of(item.back_path), caption="Reverso")
-                elif item.front_path:
+                elif has_front:
                     st.image(_thumbnail_of(item.front_path))
                 else:
                     st.error("Imagen no encontrada")
                 st.caption(card.name)
-                if item.front_path:
+                if has_front:
                     dpi = estimate_print_dpi(item.front_path)
                     if dpi:
                         st.caption(f"{dpi} DPI")
                 if card.back_name:
                     st.caption(f"Reverso: {card.back_name}")
-                    if not item.back_path:
+                    if not has_back:
                         st.error("Falta reverso")
-                if card.requires_back and not item.back_path:
+                if card.requires_back and not has_back:
                     st.error("Falta la segunda cara oficial")
                 if token:
                     qty = st.number_input("Copias", min_value=0, max_value=999,
@@ -195,7 +197,7 @@ def render_order(ctx, projects, active):
     by_id = {p.id: p for p in projects}
     selected = st.multiselect(
         "Mazos a incluir", list(by_id),
-        default=[active.id] if active else [],
+        default=None if "order_projects" in st.session_state else ([active.id] if active else []),
         format_func=lambda pid: f"{by_id[pid].name} · {by_id[pid].card_count()} cartas · {by_id[pid].token_count()} fichas · {pid[:6]}",
         key="order-projects",
     )
