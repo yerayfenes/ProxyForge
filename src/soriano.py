@@ -1307,7 +1307,7 @@ class Soriano:
         signature = digest.hexdigest()[:20]
         job = "pedido_" + signature
         path = self.output / "mtg" / job / ("soriano_" + job + ".pdf")
-        if path.is_file():
+        if path.is_file() and path.stat().st_size >= 11:
             with path.open("rb") as pdf:
                 if pdf.read(5) == b"%PDF-":
                     pdf.seek(-6, os.SEEK_END)
