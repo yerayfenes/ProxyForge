@@ -264,6 +264,7 @@ $("quality-filter").onchange=()=>{if(current)drawCards();};
 $("scan-all").onclick=()=>run(()=>scanProjects([current.id],true,false),"Buscando todas las versiones…");
 $("best-all").onclick=()=>run(()=>scanProjects([current.id],false,true),"Seleccionando mayor DPI…");
 $("scan-stop").onclick=()=>{stopScan=true;};
+$("reduce-tokens").onclick=()=>{if(confirm("¿Reducir las cantidades de fichas reconocidas según los generadores del mazo? Se conservan las imágenes, los reversos y las fichas excluidas."))run(()=>update("/reduce-tokens",{confirm:true}),"Calculando cantidades de fichas…");};
 $("token-form").onsubmit=e=>{e.preventDefault();run(async()=>{await update("/tokens",{name:$("token-name").value,back:$("token-back").value,quantity:Number($("token-qty").value)});$("token-form").reset();},"Añadiendo ficha…");};
 $("close-art").onclick=()=>$("art-dialog").close();
 async function saveLookup(value){
