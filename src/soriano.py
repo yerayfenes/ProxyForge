@@ -6,6 +6,9 @@ import hashlib
 import io
 import json
 import logging
+import os
+import time
+from concurrent.futures import ThreadPoolExecutor
 import re
 import shutil
 from pathlib import Path
@@ -28,6 +31,11 @@ from .tokens import discover_tokens
 class Soriano:
     def __init__(self, root: Path = Path("."), strategy=None):
         self.root = root
+        # Bounded parallel I/O; no CPU-count-sized flood of remote API calls.
+        try:
+            self.workers = max(1, min(32, int(os.environ.get("PROXYFORGE_WORKERS", "12"))))
+        except ValueError:
+            self.workers = 12
         self.images = root / "input" / "images"
         self.output = root / "output"
         self.store = ProjectStore(self.output / "projects")
@@ -247,14 +255,15 @@ class Soriano:
                 except OSError:
                     logging.exception("Could not remove obsolete image %s", path)
 
-    def resolve_with_bank(self, pid, item, token=False):
+    def resolve_with_bank(self, pid, item, token=False, resolver=None):
         """Reuse the active name before contacting either image source."""
+        resolve = resolver or (lambda card: self.resolve_entry(pid, card))
         item = self.apply_item(item, token)
         card = item.card
         if not self.valid(item.front_path) or (card.requires_back and not self.valid(item.back_path)):
             # An explicitly paired token reverse is resolved independently.
             lookup = card.model_copy(update={"back_name": None, "back_art": None, "back_search_name": None}) if card.back_name else card
-            result = self.resolve_entry(pid, lookup)
+            result = resolve(lookup)
             if card.back_name and not result.card.requires_back:
                 result = result.model_copy(update={"card": result.card.model_copy(update={
                     "back_name": card.back_name, "back_art": card.back_art,
@@ -273,8 +282,8 @@ class Soriano:
                 item = result
             card = item.card
         if card.back_name and not card.requires_back and not self.valid(item.back_path):
-            reverse = self.resolve_entry(pid, DeckCard(name=card.back_name, quantity=1,
-                                                       search_name=card.back_search_name, art=card.back_art))
+            reverse = resolve(DeckCard(name=card.back_name, quantity=1,
+                                       search_name=card.back_search_name, art=card.back_art))
             if not reverse.card.requires_back and self.valid(reverse.front_path):
                 item = item.model_copy(update={"back_path": reverse.front_path,
                     "card": card.model_copy(update={"back_art": reverse.card.art})})
@@ -282,6 +291,60 @@ class Soriano:
         if item.card.back_name and not item.card.requires_back:
             self.publish(item, token, "back")
         return self.apply_item(item, token)
+
+    def resolve_batch(self, pid, entries, token_start):
+        """Plan unique missing faces, download concurrently, publish serially.
+
+        The workers never mutate the canonical bank or project JSON. Existing
+        bank hits skip all network work, and paired token faces share a task.
+        """
+        start = time.monotonic()
+        tasks = {}
+        def key(card, token):
+            return (name_key(card.name, token), card.requires_back)
+
+        for i, original in enumerate(entries):
+            token = i >= token_start
+            item = self.apply_item(original, token)
+            card = item.card
+            if not self.valid(item.front_path) or (card.requires_back and not self.valid(item.back_path)):
+                front = card.model_copy(update={"back_name": None, "back_art": None,
+                                                "back_search_name": None}) if card.back_name else card
+                tasks.setdefault(key(front, token), front)
+            if card.back_name and not card.requires_back and not self.valid(item.back_path):
+                reverse = DeckCard(name=card.back_name, quantity=1,
+                                   search_name=card.back_search_name, art=card.back_art)
+                tasks.setdefault(key(reverse, token), reverse)
+
+        prepared = {}
+        if tasks:
+            inputs = list(tasks.values())
+            results = self.exporter.resolve_images(pid, [self.lookup_card(c) for c in inputs],
+                                                   workers=self.workers)
+            for k, card, result in zip(tasks, inputs, results):
+                prepared[k] = result.model_copy(update={"card": self.restore_reference(card, result.card)})
+
+        resolved = []
+        for i, item in enumerate(entries):
+            token = i >= token_start
+            def reuse(card):
+                result = prepared.get(key(card, token))
+                if result is None:
+                    return self.resolve_entry(pid, card)
+                # Reuse pixels and the selected print, not another entry's
+                # quantity, original reference, foil flags or token pairing.
+                if result.card.requires_back:
+                    updated = card.model_copy(update={"name": result.card.name,
+                        "art": result.card.art, "requires_back": True, "front_only": False,
+                        "back_name": None, "back_art": None})
+                else:
+                    updated = card.model_copy(update={"art": result.card.art,
+                        "front_only": result.card.front_only})
+                return result.model_copy(update={"card": updated})
+            resolved.append(self.resolve_with_bank(pid, item, token, reuse))
+        logging.info("Resolved %d references (%d unique missing faces, %d workers) in %.2fs",
+                     len(entries), len(tasks), self.workers, time.monotonic()-start)
+        return resolved
 
     def migrate_name_bank(self):
         projects = self.store.list()
@@ -426,8 +489,7 @@ class Soriano:
             extra, warnings = discover_tokens(cards)
             cards.extend(extra)
         pid = uuid4().hex
-        resolved = [self.resolve_with_bank(pid, ResolvedCard(card=card), i >= count)
-                    for i, card in enumerate(cards)]
+        resolved = self.resolve_batch(pid, [ResolvedCard(card=card) for card in cards], count)
         p = Project(id=pid, name=name.strip() or "mazo", source_url=url, deck_text=text,
                     resolved=resolved, token_start=count, token_warnings=warnings,
                     common_back=self.default)
