@@ -5,6 +5,7 @@ import base64
 import hashlib
 import io
 import json
+import logging
 import re
 import shutil
 from pathlib import Path
@@ -14,6 +15,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from .exporter import Exporter, estimate_print_dpi
 from .models import ArtOption, DeckCard, ResolvedCard
+from .image_bank import card_name, name_key, filename, write_png
 from .moxfield import import_deck_url
 from .parser import parse_deck_text
 from .projects import Project, ProjectStore, combine_projects
@@ -32,8 +34,10 @@ class Soriano:
         self.strategy = strategy if strategy is not None else MTGStrategy()
         self.cache = self.output / "images"
         self.cache.mkdir(parents=True, exist_ok=True)
+        self.downloads = self.cache / '.downloads'
+        self.downloads.mkdir(exist_ok=True)
         self.exporter = Exporter(
-            self.strategy, str(self.output / "mtg"), soriano=True, shared_images_dir=self.cache,
+            self.strategy, str(self.output / "mtg"), soriano=True, shared_images_dir=self.downloads,
             strategy_factory=lambda name: LocalStrategy(str(self.images))
             if name == "local" else self.strategy,
         )
@@ -54,30 +58,17 @@ class Soriano:
             self.catalog = json.loads(self.catalog_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             self.catalog = {}
-        self.selection_path = self.output / "art_selection.json"
+        self.legacy_selection_path = self.output / "art_selection.json"
+        self.selection_path = self.output / "art_bank.json"
         try:
             self.selections = json.loads(self.selection_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             self.selections = {}
-        self.backup_legacy_projects()
-        self.migrate_images()
-        self.migrate_selections()
-
-    def backup_legacy_projects(self):
-        if self.selection_path.is_file():
-            return
-        backup = self.output / "project-backups-v2"
-        backup.mkdir(parents=True, exist_ok=True)
-        for path in self.store.folder.glob("*.json"):
-            target = backup / path.name
-            if not target.is_file():
-                shutil.copyfile(path, target)
+        self.migrate_name_bank()
 
     @staticmethod
     def art_key(name):
-        clean, edition, number = _parse_card_reference(name)
-        return "|".join((" ".join(clean.casefold().split()), edition or "",
-                         _collector_key(number) if number else ""))
+        return name_key(name)
 
     @staticmethod
     def lookup_name(card, face="front"):
@@ -109,119 +100,257 @@ class Soriano:
             raise ValueError("La ficha emparejada no puede sustituirse por una carta de dos caras oficiales.")
         return result.model_copy(update={"card": self.restore_reference(card, result.card)})
 
-    def face_refs(self, item):
-        if item.card.requires_back:
-            return []
-        refs = [("front_path", "art", item.card.name)]
-        if item.card.back_name:
-            refs.append(("back_path", "back_art", item.card.back_name))
-        return refs
-
     def save_selections(self):
         tmp = self.selection_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.selections, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(self.selection_path)
 
+    @staticmethod
+    def valid(path):
+        return path is not None and Path(path).is_file()
+
+    def bank_record(self, name, token=False, pair=False, paired=False):
+        key = name_key(name, token)
+        record = self.selections.get(key)
+        if record and (not pair or record.get("back_path")) and (not paired or not record.get("back_path")):
+            return key, record
+        # A deck may use just the front name of a physical DFC.
+        if not token and not paired:
+            front = card_name(name).casefold().split(" // ")[0]
+            candidates = [(k, r) for k, r in self.selections.items()
+                          if r.get("back_path") and not k.startswith("token:")
+                          and k.split(" // ")[0] == front]
+            if len(candidates) == 1:
+                return candidates[0]
+        return key, None
+
+    def apply_item(self, item, token=False):
+        card = item.card
+        _, choice = self.bank_record(card.name, token, card.requires_back, bool(card.back_name))
+        paths, arts = {}, {}
+        if choice and self.valid(choice.get("path")):
+            if choice.get("back_path"):
+                if self.valid(choice["back_path"]):
+                    paths.update(front_path=Path(choice["path"]), back_path=Path(choice["back_path"]))
+                    arts.update(art=choice.get("art"), requires_back=True, front_only=False,
+                                back_name=None, back_art=None, back_search_name=None)
+            elif not card.requires_back:
+                paths["front_path"] = Path(choice["path"])
+                arts["art"] = choice.get("art")
+            if paths and choice.get("search_name"):
+                arts["search_name"] = choice["search_name"]
+        if card.back_name and not card.requires_back:
+            _, choice = self.bank_record(card.back_name, token, paired=True)
+            if choice and self.valid(choice.get("path")):
+                paths["back_path"] = Path(choice["path"])
+                arts["back_art"] = choice.get("art")
+                if choice.get("search_name"):
+                    arts["back_search_name"] = choice["search_name"]
+        if not paths:
+            return item
+        return item.model_copy(update={**paths, "card": card.model_copy(update=arts)})
+
     def apply_selections(self, p):
-        if p.kind == 'custom_tokens':
+        if p.kind == "custom_tokens":
             return False
         changed = False
         for i, item in enumerate(p.resolved):
-            paths, arts = {}, {}
-            for path_field, art_field, name in self.face_refs(item):
-                choice = self.selections.get(self.art_key(name))
-                if not choice:
-                    continue
-                path = Path(choice["path"])
-                if not path.is_file():
-                    continue
-                if getattr(item, path_field) != path or getattr(item.card, art_field) != choice["art"]:
-                    paths[path_field] = path
-                    arts[art_field] = choice["art"]
-                    if "search_name" in choice:
-                        arts["search_name" if art_field == "art" else "back_search_name"] = choice["search_name"]
-            if paths:
-                p.resolved[i] = item.model_copy(update={
-                    **paths, "card": item.card.model_copy(update=arts)
-                })
+            updated = self.apply_item(item, i >= p.token_start)
+            if updated != item:
+                p.resolved[i] = updated
                 changed = True
         return changed
 
-    def migrate_selections(self):
-        projects = self.store.list()
-        # Existing selections (especially manual choices) are never replaced
-        # on restart. Initial conflicts choose the best locally measured DPI.
-        initial = not self.selection_path.is_file()
-        if initial:
-            for p in projects:
-                if p.kind == 'custom_tokens':
-                    continue
-                for item in p.resolved:
-                    for path_field, art_field, name in self.face_refs(item):
-                        path = getattr(item, path_field)
-                        if not path or not path.is_file():
-                            continue
-                        key = self.art_key(name)
-                        dpi = estimate_print_dpi(path) or 0
-                        old = self.selections.get(key)
-                        if not old or dpi > old.get("dpi", 0):
-                            self.selections[key] = {"art": getattr(item.card, art_field),
-                                                    "path": str(path), "dpi": dpi, "manual": False}
-            self.save_selections()
-        for p in projects:
-            if self.apply_selections(p):
-                self.store.save(p)
+    def publish(self, item, token=False, face="front", manual=False, replace=False):
+        """Store one selected image, or one complete verified pair, under its name."""
+        card = item.card
+        pair = card.requires_back
+        if pair:
+            if not self.valid(item.front_path) or not self.valid(item.back_path):
+                return
+            name, art, path, alias = card.name, card.art, item.front_path, card.search_name
+        elif face == "back":
+            name, art, path, alias = card.back_name, card.back_art, item.back_path, card.back_search_name
+        else:
+            name, art, path, alias = card.name, card.art, item.front_path, card.search_name
+        if not name or not self.valid(path):
+            return
+        key, previous = self.bank_record(name, token, pair, bool(card.back_name) or face == "back")
+        if previous and not replace and self.valid(previous.get("path")) and (
+            not pair or self.valid(previous.get("back_path"))
+        ):
+            return
+        # A complete DFC must never overwrite a single-face image or vice versa.
+        if previous is None and key in self.selections:
+            return
+        target = filename(self.cache, key, name, self.selections)
+        write_png(Path(path), target)
+        entry = {"name": name, "art": art, "path": str(target),
+                 "dpi": estimate_print_dpi(target) or 0, "manual": manual,
+                 "search_name": alias}
+        if pair:
+            reverse = filename(self.cache, key, name, self.selections, back=True)
+            write_png(Path(item.back_path), reverse)
+            entry["back_path"] = str(reverse)
+        self.selections[key] = entry
 
     def sync_selection(self, p, item, face, manual=True):
-        if p.kind == 'custom_tokens' or item.card.requires_back:
+        if p.kind == "custom_tokens":
             self.store.save(p)
             return
-        name = item.card.name if face == "front" else item.card.back_name
-        path = item.front_path if face == "front" else item.back_path
-        art = item.card.art if face == "front" else item.card.back_art
-        if not name or not path or not path.is_file():
-            return
-        self.selections[self.art_key(name)] = {
-            "art": art, "path": str(path), "dpi": estimate_print_dpi(path) or 0, "manual": manual,
-            "search_name": item.card.search_name if face == "front" else item.card.back_search_name
-        }
+        index = next(i for i, current in enumerate(p.resolved) if current is item or current == item)
+        old_paths = self.managed_paths()
+        self.publish(item, index >= p.token_start, face, manual, replace=True)
         self.save_selections()
         self.apply_selections(p)
         self.store.save(p)
         for other in self.store.list():
             if other.id != p.id and self.apply_selections(other):
                 self.store.save(other)
+        self.cleanup_bank(old_paths)
 
-    def migrate_images(self):
-        """Copy old project images to the shared cache without network calls.
-        Leave legacy files intact as a backup; conflicts retain both versions.
-        """
-        for project in self.store.list():
-            changed = False
-            for i, item in enumerate(project.resolved):
-                updates = {}
-                card = item.card
-                for face, old in (("front_path", item.front_path), ("back_path", item.back_path)):
-                    if not old or not old.is_file() or old.parent.resolve() == self.cache.resolve():
+    def managed_paths(self):
+        paths = set()
+        for p in self.store.list():
+            paths.add(p.common_back.resolve())
+            for item in p.resolved:
+                paths.update(path.resolve() for path in (item.front_path, item.back_path) if path)
+        for entry in self.selections.values():
+            paths.update(Path(entry[field]).resolve() for field in ("path", "back_path") if entry.get(field))
+        return paths
+
+    def cleanup_bank(self, previous=()):
+        """Only remove generated cache files no saved project or bank record uses."""
+        live = self.managed_paths()
+        cache = self.cache.resolve()
+        legacy = (self.output / "mtg").resolve()
+        candidates = set(previous)
+        candidates.update(p.resolve() for p in self.downloads.glob("*.png"))
+        candidates.update(p.resolve() for p in self.cache.glob("*.png")
+                          if re.fullmatch(r"[A-Za-z0-9_-]+_[a-f0-9]{32}(?:-[a-f0-9]{16})?\.png", p.name))
+        for path in candidates - live:
+            path = Path(path)
+            in_legacy = path.is_relative_to(legacy) and path.parent.name == "images"
+            if path.parent in (cache, self.downloads.resolve()) or in_legacy:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    logging.exception("Could not remove obsolete image %s", path)
+
+    def resolve_with_bank(self, pid, item, token=False):
+        """Reuse the active name before contacting either image source."""
+        item = self.apply_item(item, token)
+        card = item.card
+        if not self.valid(item.front_path) or (card.requires_back and not self.valid(item.back_path)):
+            # An explicitly paired token reverse is resolved independently.
+            lookup = card.model_copy(update={"back_name": None, "back_art": None, "back_search_name": None}) if card.back_name else card
+            result = self.resolve_entry(pid, lookup)
+            if card.back_name and not result.card.requires_back:
+                result = result.model_copy(update={"card": result.card.model_copy(update={
+                    "back_name": card.back_name, "back_art": card.back_art,
+                    "back_search_name": card.back_search_name}),
+                    "back_path": item.back_path})
+            if result.card.requires_back:
+                if self.valid(result.front_path) and self.valid(result.back_path):
+                    item = result
+                elif card.requires_back and card.art == result.card.art:
+                    item = result.model_copy(update={
+                        "front_path": item.front_path if self.valid(item.front_path) else result.front_path,
+                        "back_path": item.back_path if self.valid(item.back_path) else result.back_path})
+                elif not self.valid(item.front_path):
+                    item = result
+            elif not self.valid(item.front_path):
+                item = result
+            card = item.card
+        if card.back_name and not card.requires_back and not self.valid(item.back_path):
+            reverse = self.resolve_entry(pid, DeckCard(name=card.back_name, quantity=1,
+                                                       search_name=card.back_search_name, art=card.back_art))
+            if not reverse.card.requires_back and self.valid(reverse.front_path):
+                item = item.model_copy(update={"back_path": reverse.front_path,
+                    "card": card.model_copy(update={"back_art": reverse.card.art})})
+        self.publish(item, token)
+        if item.card.back_name and not item.card.requires_back:
+            self.publish(item, token, "back")
+        return self.apply_item(item, token)
+
+    def migrate_name_bank(self):
+        projects = self.store.list()
+        if self.selection_path.is_file():
+            for p in projects:
+                if self.apply_selections(p):
+                    self.store.save(p)
+            self.cleanup_bank()
+            return
+        # Back up JSON before changing references. Original user uploads stay
+        # in input/images; only redundant managed downloads are reclaimed.
+        backup = self.output / "project-backups-v3"
+        backup.mkdir(parents=True, exist_ok=True)
+        old_backup = self.output / "project-backups-v2"
+        old_backup.mkdir(exist_ok=True)
+        for path in self.store.folder.glob("*.json"):
+            for folder in (backup, old_backup):
+                target = folder / path.name
+                if not target.is_file():
+                    shutil.copyfile(path, target)
+        try:
+            legacy = json.loads(self.legacy_selection_path.read_text(encoding="utf-8"))
+            shutil.copyfile(self.legacy_selection_path, backup / "art_selection.json")
+        except (OSError, ValueError):
+            legacy = {}
+        previous = self.managed_paths()
+        candidates = []
+        for p in projects:
+            if p.kind == "custom_tokens":
+                continue
+            for i, item in enumerate(p.resolved):
+                token = i >= p.token_start
+                faces = ("front", "back") if item.card.back_name and not item.card.requires_back else ("front",)
+                for face in faces:
+                    path = item.front_path if face == "front" else item.back_path
+                    name = item.card.name if face == "front" else item.card.back_name
+                    if not name or not self.valid(path):
                         continue
-                    if face == "front_path":
-                        key = self.exporter.cache_key(card.tcg, card.name, card.art)
-                    elif card.back_name:
-                        key = self.exporter.cache_key(card.tcg, card.back_name, card.back_art)
-                    else:
-                        key = self.exporter.cache_key(card.tcg, card.name, card.art, automatic_back=True)
-                    target = self.cache / (key + ".png")
-                    if target.is_file() and target.read_bytes() != old.read_bytes():
-                        digest = hashlib.sha256(old.read_bytes()).hexdigest()[:16]
-                        target = self.cache / (key + "-" + digest + ".png")
-                    if not target.is_file():
-                        shutil.copyfile(old, target)
-                    updates[face] = target
-                if updates:
-                    project.resolved[i] = item.model_copy(update=updates)
-                    changed = True
-            if changed:
-                self.store.save(project)
+                    dpi = estimate_print_dpi(path) or 0
+                    if item.card.requires_back:
+                        if not self.valid(item.back_path):
+                            continue
+                        dpi = min(dpi, estimate_print_dpi(item.back_path) or 0)
+                    manual = any(v.get("manual") and v.get("path") and
+                                 Path(v["path"]).resolve() == path.resolve() for v in legacy.values())
+                    candidates.append((manual, dpi, p.id, i, face, token, item))
+        # Select a manual choice first, then the best existing pixel resolution.
+        for manual, _, _, _, face, token, item in sorted(candidates, key=lambda x: (x[0], x[1]), reverse=True):
+            try:
+                self.publish(item, token, face, manual)
+            except (OSError, ValueError):
+                logging.exception("Could not migrate artwork for %s", item.card.name)
+        # Fill missing images from existing bank entries, or fetch only when
+        # no reusable image is available. A failed lookup stays visible.
+        attempted = set()
+        for p in projects:
+            if p.kind == "custom_tokens":
+                continue
+            self.apply_selections(p)
+            for i, item in enumerate(p.resolved):
+                if i in p.excluded_tokens:
+                    continue
+                token = i >= p.token_start
+                key = (name_key(item.card.name, token), name_key(item.card.back_name, token) if item.card.back_name else "")
+                if not self.valid(item.front_path) or ((item.card.requires_back or item.card.back_name) and not self.valid(item.back_path)):
+                    if key not in attempted:
+                        attempted.add(key)
+                        try:
+                            p.resolved[i] = self.resolve_with_bank(p.id, item, token)
+                        except Exception:
+                            logging.exception("Could not recover image for %s", item.card.name)
+            self.apply_selections(p)
+            self.store.save(p)
+        self.save_selections()
+        for p in self.store.list():
+            if self.apply_selections(p):
+                self.store.save(p)
+        self.cleanup_bank(previous)
+        logging.info("Name bank migration complete: %d artworks", len(self.selections))
 
     def get(self, pid):
         if not re.fullmatch(r"[a-f0-9]{32}", pid):
@@ -271,12 +400,15 @@ class Soriano:
             extra, warnings = discover_tokens(cards)
             cards.extend(extra)
         pid = uuid4().hex
-        resolved = self.exporter.resolve_images(pid, cards)
+        resolved = [self.resolve_with_bank(pid, ResolvedCard(card=card), i >= count)
+                    for i, card in enumerate(cards)]
         p = Project(id=pid, name=name.strip() or "mazo", source_url=url, deck_text=text,
                     resolved=resolved, token_start=count, token_warnings=warnings,
                     common_back=self.default)
         self.apply_selections(p)
         self.store.save(p)
+        self.save_selections()
+        self.cleanup_bank()
         return p
 
     def create_token_project(self, name):
@@ -554,8 +686,10 @@ class Soriano:
         if not name.strip() or not 1 <= int(quantity) <= 999:
             raise ValueError("Ficha o cantidad no válida.")
         card = DeckCard(name=name.strip(), back_name=back.strip() or name.strip(), quantity=int(quantity))
-        p.resolved.extend(self.exporter.resolve_images(p.id, [card]))
+        p.resolved.append(self.resolve_with_bank(p.id, ResolvedCard(card=card), True))
         self.store.save(p)
+        self.save_selections()
+        self.cleanup_bank()
         return p
 
     @staticmethod
@@ -586,7 +720,7 @@ class Soriano:
         # Discover both faces of paired ordinary tokens, too.
         if card.back_name and not card.requires_back:
             self.lookup_arts(self.lookup_name(card, "back"), fresh)
-        choice = self.selections.get(self.art_key(card.name), {})
+        choice = self.selections.get(name_key(card.name, i >= p.token_start), {})
         if best and i < p.token_start and not card.requires_back and not choice.get("manual") and not (card.art or "").startswith("file:"):
             current_dpi = estimate_print_dpi(item.front_path) if item.front_path and item.front_path.is_file() else 0
             for option in options:
