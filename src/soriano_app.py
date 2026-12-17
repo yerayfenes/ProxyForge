@@ -1,7 +1,6 @@
 """Minimal Magic-only interface for Imprenta Soriano."""
 from __future__ import annotations
 
-import hashlib
 import logging
 import sys
 from pathlib import Path
@@ -122,6 +121,8 @@ def render_entries(indices, token=False):
                     st.caption(f"Reverso: {card.back_name}")
                     if not item.back_path:
                         st.error("Falta reverso")
+                if card.requires_back and not item.back_path:
+                    st.error("Falta la segunda cara oficial")
                 if token:
                     qty = st.number_input("Copias", min_value=0, max_value=999,
                                           value=card.quantity, step=1,
@@ -191,7 +192,7 @@ def main():
     if st.button("Reintentar imágenes que faltan"):
         exporter = _get_exporter(ctx)
         for i, item in enumerate(resolved):
-            if item.front_path is None or (item.card.back_name and item.back_path is None):
+            if item.front_path is None or ((item.card.back_name or item.card.requires_back) and item.back_path is None):
                 resolved[i] = exporter.resolve_images(st.session_state.deck_name, [item.card])[0]
         st.session_state.pdfs = []
         st.rerun()
