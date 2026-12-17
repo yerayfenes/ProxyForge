@@ -259,6 +259,29 @@ quick test prints). Set `PROXYFORGE_OUTPUT_DIR` to change the default output fol
 
 ---
 
+## 🖨️ Archidekt + Imprenta Soriano
+
+1. Open a public deck in Archidekt and select the specific printings you want.
+2. In the ProxyForge web UI, paste the deck URL (or numeric ID) into **URL o ID de Archidekt** and click **Buscar imágenes**. No TXT export is needed. The importer keeps the card quantities, set codes and collector numbers, including commanders, and excludes sideboard/maybeboard and other non-deck categories.
+3. Review the images: existing MTG exact-printing MPC Autofill matching picks the highest-DPI named match, with Scryfall fallback. A matching MPC filename is not a guarantee of official art, so review the previews.
+4. Select **Formato de impresión → Soriano**, leave resolution at **Original**, and enable **Reverso común**. Upload your own proxy back image or choose an image previously saved in the local images directory. Cards with their own reverse keep it.
+5. Click **Generar PDFs** and download `soriano_<deck>.pdf`. If foil markers are retained, foil cards get a separate duplex PDF. Foil markers are ignored by default on Archidekt imports so everything can use the same stock.
+
+The Soriano preset uses A4, a 3 × 3 grid, 63 × 88 mm trim, 2 mm bleed, a 5 mm gutter (1 mm clear between opposing bleeds), fixed crop marks, odd front pages and even mirrored back pages for long-edge duplex printing. It refuses to generate an incomplete deck if a required image is missing. A partial last sheet keeps its empty slots. It does not convert the original image colors to CMYK or certify PDF/X compliance; confirm color requirements and duplex orientation with the printer before ordering.
+
+The standard export mode remains unchanged. Soriano's [self-imposed card PDF instructions](https://imprentasoriano.com/producto/baraja-de-cartas) specify at least 2 mm bleed and crop marks; the wider gutter avoids overlapping bleed.
+
+CLI example:
+
+```bash
+python src/main.py --archidekt https://archidekt.com/decks/29377381/manaburn \
+  --tcg mtg --soriano --card-back input/images/proxy-back.png --output output
+```
+
+Add `--preserve-foil` if you want to split foil cards into their own PDF.
+
+---
+
 ## ⚙️ CLI Arguments
 
 | Flag | Short | Default | Description |
