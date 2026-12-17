@@ -13,6 +13,8 @@ from PIL import Image
 import io
 
 from .soriano import Soriano
+from .exporter import _source_bleed_mm
+from .padding import analyze_padding
 
 STATIC = Path(__file__).parent / "web"
 MAX_BODY = 40 * 1024 * 1024
@@ -47,10 +49,19 @@ def handler_for(app):
                 while chunk := f.read(1024 * 1024):
                     self.wfile.write(chunk)
 
-        def preview(self, path):
+        def preview(self, path, trimmed=False):
             if not path or not path.is_file():
                 raise ValueError("Imagen no encontrada.")
-            with Image.open(path) as im:
+            with Image.open(path) as source:
+                im = source
+                if trimmed:
+                    bleed = _source_bleed_mm(path)
+                    zoom = analyze_padding(path, bleed).zoom
+                    w, h = im.size
+                    fw = 63 / ((63 + 2 * bleed) * zoom)
+                    fh = 88 / ((88 + 2 * bleed) * zoom)
+                    im = im.crop((round(w*(1-fw)/2), round(h*(1-fh)/2),
+                                  round(w*(1+fw)/2), round(h*(1+fh)/2)))
                 im.thumbnail((380, 530))
                 buffer = io.BytesIO()
                 im.convert("RGB").save(buffer, "JPEG", quality=88)
@@ -77,7 +88,8 @@ def handler_for(app):
                     item = app.index(app.get(parts[2]), int(parts[4]))
                     if parts[5] not in ("front", "back"):
                         raise ValueError("Cara no válida.")
-                    self.preview(item.front_path if parts[5] == "front" else item.back_path)
+                    self.preview(item.front_path if parts[5] == "front" else item.back_path,
+                                 trimmed=query.get("trim", ["0"])[0] == "1")
                 elif len(parts) == 3 and parts[:2] == ["api", "pdf"]:
                     self.file(app.order_path(parts[2]), download=True)
                 else:
