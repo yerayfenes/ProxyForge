@@ -116,9 +116,9 @@ def test_dfc_actual_strategy_import_and_multi_sheet_mirroring(tmp_path, monkeypa
     combined = combine_projects([p,q])
     seen = []
     original = app.exporter._card_ops
-    def track(writer, geo, image, col, row, tone):
+    def track(writer, geo, image, col, row, tone, image_geometry=None):
         seen.append((image,col,row))
-        return original(writer,geo,image,col,row,tone)
+        return original(writer,geo,image,col,row,tone,image_geometry)
     monkeypatch.setattr(app.exporter,"_card_ops",track)
     pdf = app.exporter.render_pdfs("dfc_test",combined)[0]
     assert pdf.read_bytes().startswith(b"%PDF")
