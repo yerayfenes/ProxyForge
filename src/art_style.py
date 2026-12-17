@@ -22,4 +22,11 @@ def style_rank(option, preference):
 def style_from_option(option):
     text = " ".join((option.label, option.keywords, option.source))
     full = bool(FULL_ART.search(text) or re.search(r"\bsilvan(?:mtg)?\b", text, re.I))
-    return {"source": option.source, "frame": "full-art" if full else "standard"}
+    source = option.source
+    # Older saved galleries predate the dedicated contributor field. Their
+    # MPC label already included source after DPI/file size, before card name.
+    if not source and option.value.startswith("mpc:"):
+        parts = option.label.split(" · ")
+        if len(parts) >= 4 and not re.search(r"\b(?:DPI|MB)\b", parts[-2]):
+            source = parts[-2].strip()
+    return {"source": source, "frame": "full-art" if full else "standard"}
