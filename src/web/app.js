@@ -189,6 +189,22 @@ async function scanProjects(ids,fresh,best){
     if(current){current=await api("/api/projects/"+current.id);await drawDetail();}
   }
 }
+let removeId=null;
+$("remove-project").onclick=()=>{
+  if(!current||busy)return;
+  removeId=current.id;
+  $("remove-message").textContent="¿Eliminar «"+current.name+"»?";
+  $("remove-dialog").showModal();
+};
+$("cancel-remove").onclick=()=>$("remove-dialog").close();
+$("confirm-remove").onclick=()=>run(async()=>{
+  const id=removeId;
+  await api("/api/projects/"+id+"/remove",{confirm:true});
+  selected.delete(id);current=null;invalidate();
+  $("remove-dialog").close();$("detail").hidden=true;$("empty").hidden=false;
+  await refresh();
+  if(projects.length)await openProject(projects[0].id);
+},"Eliminando proyecto…");
 $("new-custom").onclick=()=>{$("new-custom-name").value="";$("new-custom-dialog").showModal();$("new-custom-name").focus();};
 $("close-custom").onclick=()=>$("new-custom-dialog").close();
 $("new-custom-form").onsubmit=e=>{e.preventDefault();run(async()=>{
