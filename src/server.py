@@ -129,6 +129,11 @@ def handler_for(app):
                     p = app.get(parts[2])
                     if len(parts) == 3:
                         p = app.change(p, data)
+                    elif parts[3:] == ["remove"]:
+                        if data.get("confirm") is not True:
+                            raise ValueError("Confirma la eliminación del proyecto.")
+                        self.json(app.remove_project(p.id))
+                        return
                     elif parts[3:] == ["retry"]:
                         p = app.retry(p)
                     elif len(parts) == 5 and parts[3] == "scan":
