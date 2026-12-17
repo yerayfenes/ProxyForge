@@ -27,6 +27,10 @@ Docker exposes the local web app only on 127.0.0.1:8501. This is a trusted local
 
 The automatic reserve is intentionally small: 1–2 generator copies → 1 token, 3–4 → 3, 5–7 → 4, and 8 or more → 5. Repeated triggers, variable amounts and doublers do not multiply this stock. Equivalent token printings share a reserve; emblems and reference aids default to one. Quantities remain manually editable. In an existing deck's Fichas tab, **Reducir fichas a cantidades recomendadas** reduces matching references only, preserving art, backs and exclusions; unmatched tokens are not changed. Custom token projects are unaffected.
 
+## Cache-first imports
+
+Before requesting artwork, each import checks the canonical image bank for every required face. Existing cards reuse the selected art irrespective of edition, with complete official DFC pairs kept together and rules-distinct token printings kept separate. The import report counts cached references and unique missing face requests. The optional gallery/highest-DPI scan during import is limited to references that needed images at preflight. Existing images are not automatically upgraded or downloaded again; use the explicit project artwork controls to replace them. The optional highest-DPI pass can still download alternate candidates for new cards. At startup, missing index records can be recovered from known project images; unindexed files without card metadata are not guessed to be single-faced cards.
+
 ## Import performance
 
 The local app resolves unique missing faces with up to 12 concurrent I/O workers (set `PROXYFORGE_WORKERS` to 1–32 in your shell or Docker Compose `.env`). Existing named artwork is reused across decks. Scryfall collection metadata is batched in groups of up to 75; MPC metadata uses its existing batch endpoints. Scryfall's request starts are paced at 0.2 s, MPC retains its existing pacing and backoff. Workers use separate HTTP sessions; project and image-bank writes remain sequential.
