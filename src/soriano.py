@@ -79,6 +79,36 @@ class Soriano:
         return "|".join((" ".join(clean.casefold().split()), edition or "",
                          _collector_key(number) if number else ""))
 
+    @staticmethod
+    def lookup_name(card, face="front"):
+        return (card.back_search_name or card.back_name) if face == "back" else (card.search_name or card.name)
+
+    @staticmethod
+    def lookup_card(card):
+        """Temporary lookup identity; never replace the original deck reference."""
+        return card.model_copy(update={
+            "name": card.search_name or card.name,
+            "back_name": card.back_search_name or card.back_name,
+            "search_name": None, "back_search_name": None,
+        })
+
+    @staticmethod
+    def restore_reference(original, resolved):
+        if not (original.search_name or original.back_search_name):
+            return resolved
+        return resolved.model_copy(update={
+            "name": original.name,
+            "search_name": original.search_name,
+            "back_name": None if resolved.requires_back else original.back_name,
+            "back_search_name": None if resolved.requires_back else original.back_search_name,
+        })
+
+    def resolve_entry(self, pid, card):
+        result = self.exporter.resolve_images(pid, [self.lookup_card(card)])[0]
+        if card.back_name and result.card.requires_back:
+            raise ValueError("La ficha emparejada no puede sustituirse por una carta de dos caras oficiales.")
+        return result.model_copy(update={"card": self.restore_reference(card, result.card)})
+
     def face_refs(self, item):
         if item.card.requires_back:
             return []
@@ -106,6 +136,8 @@ class Soriano:
                 if getattr(item, path_field) != path or getattr(item.card, art_field) != choice["art"]:
                     paths[path_field] = path
                     arts[art_field] = choice["art"]
+                    if choice.get("search_name"):
+                        arts["search_name" if art_field == "art" else "back_search_name"] = choice["search_name"]
             if paths:
                 p.resolved[i] = item.model_copy(update={
                     **paths, "card": item.card.model_copy(update=arts)
@@ -146,7 +178,8 @@ class Soriano:
         if not name or not path or not path.is_file():
             return
         self.selections[self.art_key(name)] = {
-            "art": art, "path": str(path), "dpi": estimate_print_dpi(path) or 0, "manual": manual
+            "art": art, "path": str(path), "dpi": estimate_print_dpi(path) or 0, "manual": manual,
+            "search_name": item.card.search_name if face == "front" else item.card.back_search_name
         }
         self.save_selections()
         self.apply_selections(p)
@@ -208,7 +241,10 @@ class Soriano:
                 "token": i >= p.token_start, "excluded": i in p.excluded_tokens,
                 "requires_back": card.requires_back, "back_name": card.back_name,
                 "art": card.art, "front": bool(front), "back": bool(back),
-                "back_art": card.back_art, "versions": len(self.catalog[card.name]) if card.name in self.catalog else None,
+                "back_art": card.back_art, "search_name": card.search_name, "back_search_name": card.back_search_name,
+                "clean_name": _parse_card_reference(self.lookup_name(card))[0],
+                "back_clean_name": _parse_card_reference(self.lookup_name(card, "back"))[0] if card.back_name else None,
+                "versions": len(self.catalog[self.lookup_name(card)]) if self.lookup_name(card) in self.catalog else None,
                 "dpi": estimate_print_dpi(item.front_path) if front else None,
             })
         return dict(self.summary(p), source=p.source_url, warnings=p.token_warnings,
@@ -282,6 +318,17 @@ class Soriano:
     def change_card(self, p, i, data):
         item = self.index(p, i)
         card = item.card
+        for field in ("search_name", "back_search_name"):
+            if field not in data:
+                continue
+            value = data[field]
+            if value is not None and (not isinstance(value, str) or len(value) > 250 or any(ord(c) < 32 for c in value)):
+                raise ValueError("Nombre de búsqueda no válido.")
+            value = value.strip() if value else None
+            if field == "back_search_name" and not card.back_name:
+                raise ValueError("El reverso oficial se busca junto con el anverso.")
+            original = card.name if field == "search_name" else card.back_name
+            card = card.model_copy(update={field: value if value and value != original else None})
         if "quantity" in data:
             qty = int(data["quantity"])
             if not 0 <= qty <= 999 or (qty == 0 and i < p.token_start):
@@ -299,10 +346,10 @@ class Soriano:
             # Verify physical layout before allowing a common reverse.
             verify = getattr(self.strategy, "soriano_faces", None)
             if verify:
-                checked = verify(card)
+                checked = verify(self.lookup_card(card))
                 if checked is None:
                     raise ValueError("No se pudo verificar el tipo de carta. Reintenta la búsqueda.")
-                card = checked
+                card = self.restore_reference(card, checked)
             if card.requires_back and not data.get("confirm_official"):
                 raise ValueError("Confirma que la imagen corresponde a la cara oficial de esta edición.")
             if face == "back" and not (card.requires_back or card.back_name):
@@ -333,7 +380,7 @@ class Soriano:
             if card.requires_back and (face != "front" or not art or not art.startswith("scryfall:")):
                 raise ValueError("Selecciona una impresión oficial con sus dos caras.")
             candidate = card.model_copy(update={"back_art" if face == "back" else "art": art})
-            updated = self.exporter.resolve_images(p.id, [candidate])[0]
+            updated = self.resolve_entry(p.id, candidate)
             if (face == "front" and updated.front_path is None) or (face == "back" and updated.back_path is None):
                 raise ValueError("No se pudo descargar ese arte; se mantiene el anterior.")
             if card.requires_back and (not updated.card.requires_back or not updated.back_path):
@@ -360,7 +407,18 @@ class Soriano:
             if (not item.front_path or not item.front_path.is_file()
                 or ((item.card.requires_back or item.card.back_name)
                     and (not item.back_path or not item.back_path.is_file()))):
-                updated = self.exporter.resolve_images(p.id, [item.card])[0]
+                card = item.card
+                # If the alias was edited to recover a missing face, search it
+                # without a stale printing marker from the original import.
+                edits = {}
+                if card.search_name and (not item.front_path or not item.front_path.is_file()) and not card.requires_back:
+                    edits["art"] = None
+                if card.back_search_name and (not item.back_path or not item.back_path.is_file()):
+                    edits["back_art"] = None
+                updated = self.resolve_entry(p.id, card.model_copy(update=edits))
+                if updated.card.requires_back and (not card.requires_back or card.art != updated.card.art):
+                    p.resolved[i] = updated
+                    continue
                 p.resolved[i] = updated.model_copy(update={
                     "front_path": item.front_path if item.front_path and item.front_path.is_file() else updated.front_path,
                     "back_path": item.back_path if item.back_path and item.back_path.is_file() else updated.back_path,
@@ -398,10 +456,10 @@ class Soriano:
     def scan_card(self, p, i, fresh=False, best=False):
         item = self.index(p, i)
         card = item.card
-        options = self.lookup_arts(card.name, fresh)
+        options = self.lookup_arts(self.lookup_name(card), fresh)
         # Discover both faces of paired ordinary tokens, too.
         if card.back_name and not card.requires_back:
-            self.lookup_arts(card.back_name, fresh)
+            self.lookup_arts(self.lookup_name(card, "back"), fresh)
         choice = self.selections.get(self.art_key(card.name), {})
         if best and i < p.token_start and not card.requires_back and not choice.get("manual") and not (card.art or "").startswith("file:"):
             current_dpi = estimate_print_dpi(item.front_path) if item.front_path and item.front_path.is_file() else 0
@@ -424,7 +482,7 @@ class Soriano:
             raise ValueError("Cara no válida.")
         if card.requires_back and face == "back":
             return {"total": 0, "options": []}
-        name = card.back_name if face == "back" else card.name
+        name = self.lookup_name(card, face)
         if not name:
             raise ValueError("Esta carta usa el reverso común.")
         words = query.casefold().split()
