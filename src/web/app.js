@@ -75,6 +75,7 @@ async function drawDetail() {
     const o=el("option",current.common_back+" (no disponible)");o.value=current.common_back;$("back").append(o);
   }
   $("back").value=current.common_back;
+  $("back-padding").textContent=paddingLabel(current.common_back_padding)||"Sin corrección automática de borde";
   drawCards();
 }
 function drawCards() {
@@ -97,7 +98,7 @@ function drawCards() {
     const box=el("div",undefined,"card"+(isMissing(c)?" missing":"")), faces=el("div",undefined,"faces");
     for(const face of ["front","back"]){
       if(face==="back"&&!c.back&&!c.requires_back&&!c.back_name) continue;
-      if(c[face]) {const img=el("img");img.loading="lazy";img.alt=c.name+" "+face;img.src="/api/projects/"+id+"/image/"+c.index+"/"+face+"?v="+encodeURIComponent((face==="back"?c.back_art:c.art)||"")+"-"+imageRevision;faces.append(img);}
+      if(c[face]) {const img=el("img");img.loading="lazy";img.alt=c.name+" "+face;img.src="/api/projects/"+id+"/image/"+c.index+"/"+face+"?trim=1&v="+encodeURIComponent((face==="back"?c.back_art:c.art)||"")+"-"+imageRevision;faces.append(img);}
       else {const placeholder=el("button",face==="front"?"Subir anverso":"Subir reverso","missing-face");placeholder.onclick=()=>run(()=>openArts(c.index,face,false),"Abriendo carta…");faces.append(placeholder);}
     }
     box.append(faces,el("span",c.name,"name"));
@@ -105,7 +106,10 @@ function drawCards() {
     if(c.back_search_name) box.append(el("small","Búsqueda del reverso: "+c.back_search_name));
     if(!c.front) box.append(el("small","Falta anverso","error"));
     if((c.requires_back||c.back_name)&&!c.back) box.append(el("small","Falta reverso","error"));
-    if(c.dpi) box.append(el("span",c.dpi+" DPI","dpi "+(c.dpi>=600?"good":"low")));
+    if(c.dpi) box.append(el("span",c.dpi+" DPI de origen","dpi "+(c.dpi>=600?"good":"low")));
+    for(const [label,padding] of [["Anverso",c.padding],["Reverso",c.back_padding]]){
+      const note=paddingLabel(padding);if(note)box.append(el("small",label+": "+note,"padding-note"));
+    }
     if(!custom)box.append(el("small",c.versions===null?"Versiones sin consultar":c.versions+" versiones encontradas"));
     if(c.back_name) box.append(el("small","Reverso: "+c.back_name));
     const label=el("label","Copias");const input=el("input");input.type="number";input.min=c.token?"0":"1";input.max="999";input.value=c.excluded?0:c.quantity;
@@ -117,6 +121,7 @@ function drawCards() {
     $("cards").append(box);
   }
 }
+function paddingLabel(p){if(!p)return "";if(p.zoom>1)return "Borde ajustado en PDF (+"+Math.round((p.zoom-1)*100)+"% de escala)";if(Math.min(...p.borders_mm)>=3.8)return "Borde ancho: revisar manualmente";return "";}
 let imageRevision=0;
 function isMissing(c){return !c.front||((c.requires_back||c.back_name)&&!c.back);}
 async function update(path, data) {
