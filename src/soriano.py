@@ -770,6 +770,32 @@ class Soriano:
         self.cleanup_bank(previous)
         return p
 
+    def reduce_token_reserves(self, p):
+        """Explicit opt-in for existing decks; keep art, pairs and exclusions.
+
+        Match exact token references, never guess whether same-name tokens
+        have the same abilities. Unmatched/manual tokens are left alone.
+        """
+        if p.kind != "deck":
+            raise ValueError("Solo se pueden ajustar las fichas de un mazo.")
+        cards = parse_deck_text(p.deck_text) if p.deck_text.strip() else [
+            item.card for item in p.resolved[:p.token_start]]
+        if not cards:
+            return p
+        recommendations, warnings = discover_tokens(cards)
+        targets = {name_key(card.name, True): card.quantity for card in recommendations}
+        for i in range(p.token_start, len(p.resolved)):
+            if i in p.excluded_tokens:
+                continue
+            item = p.resolved[i]
+            target = targets.get(name_key(item.card.name, True))
+            if target is not None and item.card.quantity > target:
+                p.resolved[i] = item.model_copy(update={
+                    "card": item.card.model_copy(update={"quantity": target})})
+        p.token_warnings = list(dict.fromkeys(p.token_warnings + warnings))
+        self.store.save(p)
+        return p
+
     def add_token(self, p, name, back, quantity):
         if p.kind == "custom_tokens":
             raise ValueError("Sube las imágenes de la ficha personalizada.")
