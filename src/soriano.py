@@ -136,7 +136,7 @@ class Soriano:
                 if getattr(item, path_field) != path or getattr(item.card, art_field) != choice["art"]:
                     paths[path_field] = path
                     arts[art_field] = choice["art"]
-                    if choice.get("search_name"):
+                    if "search_name" in choice:
                         arts["search_name" if art_field == "art" else "back_search_name"] = choice["search_name"]
             if paths:
                 p.resolved[i] = item.model_copy(update={
@@ -383,7 +383,7 @@ class Soriano:
             updated = self.resolve_entry(p.id, candidate)
             if (face == "front" and updated.front_path is None) or (face == "back" and updated.back_path is None):
                 raise ValueError("No se pudo descargar ese arte; se mantiene el anterior.")
-            if card.requires_back and (not updated.card.requires_back or not updated.back_path):
+            if (card.requires_back and not updated.card.requires_back) or (updated.card.requires_back and (not updated.front_path or not updated.back_path)):
                 raise ValueError("No se pudieron descargar las dos caras oficiales.")
             path = updated.front_path if face == "front" else updated.back_path
             if "minimum_dpi" in data and (estimate_print_dpi(path) or 0) <= data["minimum_dpi"]:
@@ -403,6 +403,7 @@ class Soriano:
         return p
 
     def retry(self, p):
+        recovered = []
         for i, item in enumerate(p.resolved):
             if (not item.front_path or not item.front_path.is_file()
                 or ((item.card.requires_back or item.card.back_name)
@@ -423,7 +424,13 @@ class Soriano:
                     "front_path": item.front_path if item.front_path and item.front_path.is_file() else updated.front_path,
                     "back_path": item.back_path if item.back_path and item.back_path.is_file() else updated.back_path,
                 })
+                if card.search_name and (not item.front_path or not item.front_path.is_file()) and updated.front_path:
+                    recovered.append((i, "front"))
+                if card.back_search_name and (not item.back_path or not item.back_path.is_file()) and updated.back_path:
+                    recovered.append((i, "back"))
         self.store.save(p)
+        for i, face in recovered:
+            self.sync_selection(p, p.resolved[i], face)
         return p
 
     def add_token(self, p, name, back, quantity):
