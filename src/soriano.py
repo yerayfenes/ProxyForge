@@ -13,7 +13,8 @@ from uuid import uuid4
 
 from PIL import Image, ImageDraw, ImageFont
 
-from .exporter import Exporter, estimate_print_dpi
+from .exporter import Exporter, estimate_print_dpi, _source_bleed_mm
+from .padding import analyze_padding
 from .models import ArtOption, DeckCard, ResolvedCard
 from .image_bank import card_name, name_key, filename, write_png
 from .moxfield import import_deck_url
@@ -379,6 +380,13 @@ class Soriano:
     def summary(self, p):
         return {"id": p.id, "name": p.name, "kind": p.kind, "cards": p.card_count(), "tokens": p.token_count()}
 
+    @staticmethod
+    def padding_info(path):
+        if not path or not path.is_file():
+            return None
+        result = analyze_padding(path, _source_bleed_mm(path))
+        return {"zoom": round(result.zoom, 4), "borders_mm": [round(x, 2) for x in result.borders_mm]}
+
     def detail(self, p):
         entries = []
         for i, item in enumerate(p.resolved):
@@ -395,9 +403,11 @@ class Soriano:
                 "back_clean_name": _parse_card_reference(self.lookup_name(card, "back"))[0] if card.back_name else None,
                 "versions": len(self.catalog[self.lookup_name(card)]) if self.lookup_name(card) in self.catalog else None,
                 "dpi": estimate_print_dpi(item.front_path) if front else None,
+                "padding": self.padding_info(item.front_path),
+                "back_padding": self.padding_info(item.back_path),
             })
         return dict(self.summary(p), source=p.source_url, warnings=p.token_warnings,
-                    common_back=p.common_back.name, entries=entries)
+                    common_back=p.common_back.name, common_back_padding=self.padding_info(p.common_back), entries=entries)
 
     def add(self, url="", text="", name="mazo", tokens=True):
         if url.strip():
