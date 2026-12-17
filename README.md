@@ -259,6 +259,17 @@ quick test prints). Set `PROXYFORGE_OUTPUT_DIR` to change the default output fol
 
 ---
 
+## 🗂️ Saved projects and combined orders
+
+The dedicated Magic/Soriano interface accepts multiple Archidekt or Moxfield links, one per line. Each successfully imported deck becomes an independent local project. Import failures are reported per deck; successful imports are kept.
+
+- **Mis proyectos → Abrir mazo:** switch between saved decks without re-importing or downloading their artwork. Names, pinned art, token quantities/exclusions, source URL and per-deck common reverse are saved automatically. Identical deck names are safe because each project has a unique ID.
+- **Pedido conjunto → Mazos a incluir:** choose any saved projects, including a single one. Newly imported projects are added to the selection. The exporter places all selected decks and their tokens into one continuous 3 × 3 duplex grid; it does not deduplicate physical copies across decks. Each deck keeps its chosen common reverse, and actual double-faced cards and paired tokens retain their own reverses. Edits invalidate previous exports.
+- Project metadata is stored as JSON under `output/projects/`; downloaded artwork is cached under `output/mtg/<project-id>/images/` and custom backs under `input/images/`. These are mounted Docker directories and survive container restarts. Back up both `output/` and `input/` to move projects to another machine. Missing image files are reported and can be retried.
+- The Soriano resolver checks Scryfall physical card metadata even when an MPC image is available. Transform/modal/reversible cards and true double-faced tokens use the two official faces of the same selected printing, not a generic reverse. It refuses to print if metadata or either required face cannot be verified/downloaded. Split/adventure cards with only one printed face are not treated as double-faced. Genuine DFCs use official Scryfall scans instead of arbitrary high-DPI MPC backs; their art picker is disabled in this dedicated interface to preserve the pair.
+
+---
+
 ## 🃏 Magic · Soriano (default web interface)
 
 This fork's default Docker web UI is dedicated to Magic playtest proxies and Imprenta Soriano. Run:
@@ -269,7 +280,7 @@ docker compose up --build web
 streamlit run src/soriano_app.py
 ```
 
-Open http://localhost:8501, paste a public **Archidekt or Moxfield** deck link (or a text list), and click **Importar y buscar imágenes**. The selected set and collector number are preserved. Moxfield uses its public v3/v2 API, which can reject automated access; text export remains available.
+Open http://localhost:8501, paste one or more public **Archidekt or Moxfield** deck links (or a text list), and click **Importar y guardar proyectos**. The selected set and collector number are preserved. Moxfield uses its public v3/v2 API, which can reject automated access; text export remains available.
 
 - **Mazo:** check original-printing MPC Autofill matches, with Scryfall fallback; change individual artwork if necessary.
 - **Fichas:** automatically find related token printings using Scryfall, plus common named-token fallbacks. Recommend quantities based on number of producers, copies, repeated triggers, variable amounts and token doublers. The initial reserve is capped at 30 per token type; change quantities (0 excludes), or add missing tokens manually. Real two-faced tokens preserve both official faces; other tokens receive an alternate token reverse, or the same token when no alternative exists. The front-side reserve is not reduced by pairing. These are estimates, not a game simulation; token creation can be unlimited, and unusual copy effects and incomplete related-card metadata need manual review.
