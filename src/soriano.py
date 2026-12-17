@@ -13,7 +13,7 @@ from uuid import uuid4
 from PIL import Image, ImageDraw, ImageFont
 
 from .exporter import Exporter, estimate_print_dpi
-from .models import ArtOption, DeckCard
+from .models import ArtOption, DeckCard, ResolvedCard
 from .moxfield import import_deck_url
 from .parser import parse_deck_text
 from .projects import Project, ProjectStore, combine_projects
@@ -123,6 +123,8 @@ class Soriano:
         tmp.replace(self.selection_path)
 
     def apply_selections(self, p):
+        if p.kind == 'custom_tokens':
+            return False
         changed = False
         for i, item in enumerate(p.resolved):
             paths, arts = {}, {}
@@ -152,6 +154,8 @@ class Soriano:
         initial = not self.selection_path.is_file()
         if initial:
             for p in projects:
+                if p.kind == 'custom_tokens':
+                    continue
                 for item in p.resolved:
                     for path_field, art_field, name in self.face_refs(item):
                         path = getattr(item, path_field)
@@ -169,7 +173,7 @@ class Soriano:
                 self.store.save(p)
 
     def sync_selection(self, p, item, face, manual=True):
-        if item.card.requires_back:
+        if p.kind == 'custom_tokens' or item.card.requires_back:
             self.store.save(p)
             return
         name = item.card.name if face == "front" else item.card.back_name
@@ -228,7 +232,7 @@ class Soriano:
         return Project.model_validate_json(path.read_text(encoding="utf-8"))
 
     def summary(self, p):
-        return {"id": p.id, "name": p.name, "cards": p.card_count(), "tokens": p.token_count()}
+        return {"id": p.id, "name": p.name, "kind": p.kind, "cards": p.card_count(), "tokens": p.token_count()}
 
     def detail(self, p):
         entries = []
@@ -275,6 +279,102 @@ class Soriano:
         self.store.save(p)
         return p
 
+    def create_token_project(self, name):
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > 200:
+            raise ValueError("Introduce un nombre de proyecto válido.")
+        p = Project(name=name.strip(), kind="custom_tokens", resolved=[],
+                    token_start=0, common_back=self.default)
+        self.store.save(p)
+        return p
+
+    def custom_face(self, encoded):
+        """Cache uploaded card-face pixels by content, with no external lookup."""
+        marker = "file:" + self.save_image(encoded)
+        source = self.images / marker[5:]
+        target = self.cache / (self.exporter.cache_key(None, "", marker) + ".png")
+        if not target.is_file():
+            # Normalize container format without reducing pixel dimensions.
+            with Image.open(source) as image:
+                image.convert("RGBA" if "A" in image.getbands() or "transparency" in image.info else "RGB").save(target, "PNG")
+        return marker, target
+
+    def add_custom_token(self, p, data):
+        if p.kind != "custom_tokens":
+            raise ValueError("Abre un proyecto de fichas personalizadas.")
+        name = data.get("name", "")
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > 200:
+            raise ValueError("Introduce el nombre de la ficha.")
+        qty = int(data.get("quantity", 1))
+        if not 1 <= qty <= 999:
+            raise ValueError("Cantidad no válida.")
+        mode = data.get("back_mode", "same")
+        if mode not in ("same", "custom", "common"):
+            raise ValueError("Modo de reverso no válido.")
+        if not data.get("front"):
+            raise ValueError("Sube la imagen del anverso.")
+        if mode == "custom" and not data.get("back"):
+            raise ValueError("Sube también la imagen del reverso.")
+        art, front = self.custom_face(data["front"])
+        back_art, back, back_name = None, None, None
+        if mode == "same":
+            back_art, back, back_name = art, front, name.strip()
+        elif mode == "custom":
+            back_art, back = self.custom_face(data["back"])
+            back_name = str(data.get("back_name") or "Reverso personalizado").strip()[:200]
+        p.resolved.append(ResolvedCard(
+            card=DeckCard(name=name.strip(), quantity=qty, art=art,
+                          back_name=back_name, back_art=back_art),
+            front_path=front, back_path=back))
+        self.store.save(p)
+        return p
+
+    def change_custom_token(self, p, i, data):
+        item = self.index(p, i)
+        card = item.card
+        if "quantity" in data:
+            qty = int(data["quantity"])
+            if not 0 <= qty <= 999:
+                raise ValueError("Cantidad no válida.")
+            if qty == 0:
+                p.excluded_tokens.add(i)
+            else:
+                p.excluded_tokens.discard(i)
+                card = card.model_copy(update={"quantity": qty})
+        updates = {}
+        if "name" in data:
+            name = data["name"]
+            if not isinstance(name, str) or not name.strip() or len(name.strip()) > 200:
+                raise ValueError("Nombre no válido.")
+            card = card.model_copy(update={"name": name.strip()})
+        if "image" in data:
+            face = data.get("face", "front")
+            if face not in ("front", "back"):
+                raise ValueError("Cara no válida.")
+            marker, path = self.custom_face(data["image"])
+            if face == "front":
+                same = card.back_name and item.front_path == item.back_path
+                card = card.model_copy(update={"art": marker})
+                updates["front_path"] = path
+                if same:
+                    card = card.model_copy(update={"back_art": marker})
+                    updates["back_path"] = path
+            else:
+                card = card.model_copy(update={"back_art": marker, "back_name": "Reverso personalizado"})
+                updates["back_path"] = path
+        if "back_mode" in data:
+            mode = data["back_mode"]
+            if mode == "same":
+                card = card.model_copy(update={"back_art": card.art, "back_name": card.name})
+                updates["back_path"] = updates.get("front_path", item.front_path)
+            elif mode == "common":
+                card = card.model_copy(update={"back_art": None, "back_name": None})
+                updates["back_path"] = None
+            else:
+                raise ValueError("Para un reverso diferente, sube su imagen.")
+        p.resolved[i] = item.model_copy(update={**updates, "card": card})
+        self.store.save(p)
+        return p
+
     def backs(self):
         return sorted(p.name for p in self.images.iterdir()
                       if p.is_file() and p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"))
@@ -316,6 +416,8 @@ class Soriano:
         return p.resolved[i]
 
     def change_card(self, p, i, data):
+        if p.kind == "custom_tokens":
+            return self.change_custom_token(p, i, data)
         item = self.index(p, i)
         card = item.card
         for field in ("search_name", "back_search_name"):
@@ -403,6 +505,19 @@ class Soriano:
         return p
 
     def retry(self, p):
+        if p.kind == "custom_tokens":
+            for i, item in enumerate(p.resolved):
+                updates = {}
+                for field, marker in (("front_path", item.card.art), ("back_path", item.card.back_art)):
+                    path = getattr(item, field)
+                    if (not path or not path.is_file()) and marker and marker.startswith("file:"):
+                        source = self.images / marker[5:]
+                        if source.is_file():
+                            _, updates[field] = self.custom_face(base64.b64encode(source.read_bytes()).decode())
+                if updates:
+                    p.resolved[i] = item.model_copy(update=updates)
+            self.store.save(p)
+            return p
         recovered = []
         for i, item in enumerate(p.resolved):
             if (not item.front_path or not item.front_path.is_file()
@@ -434,6 +549,8 @@ class Soriano:
         return p
 
     def add_token(self, p, name, back, quantity):
+        if p.kind == "custom_tokens":
+            raise ValueError("Sube las imágenes de la ficha personalizada.")
         if not name.strip() or not 1 <= int(quantity) <= 999:
             raise ValueError("Ficha o cantidad no válida.")
         card = DeckCard(name=name.strip(), back_name=back.strip() or name.strip(), quantity=int(quantity))
@@ -461,6 +578,8 @@ class Soriano:
         return [ArtOption.model_validate(a) for a in self.catalog[name]]
 
     def scan_card(self, p, i, fresh=False, best=False):
+        if p.kind == "custom_tokens":
+            return p
         item = self.index(p, i)
         card = item.card
         options = self.lookup_arts(self.lookup_name(card), fresh)
@@ -484,6 +603,8 @@ class Soriano:
         return p
 
     def art_options(self, p, i, query="", offset=0, face="front", fresh=False):
+        if p.kind == "custom_tokens":
+            return {"total": 0, "options": []}
         card = self.index(p, i).card
         if face not in ("front", "back"):
             raise ValueError("Cara no válida.")
