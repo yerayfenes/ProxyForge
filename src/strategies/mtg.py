@@ -275,6 +275,37 @@ class MTGStrategy(TCGStrategy):
         card = self._mpc_card(identifier)
         return bool(card and self._mpc_image_url(card))
 
+    def manual_token_reference(self, name):
+        """Resolve only token printings, never a regular card of the same name."""
+        from ..tokens import _signature, _reference
+        clean, edition, number = _parse_card_reference(name)
+        if edition and number:
+            data = self._resolve_card(name, f"{edition}:{number}")
+            prints = [data] if data and str(data.get("set", "")).lower() == edition.lower() and _collector_key(str(data.get("collector_number", ""))) == _collector_key(number) else []
+        else:
+            safe = clean.replace('"', '')
+            query = f'!"{safe}" include:extras'
+            if edition:
+                query += f" e:{edition}"
+            prints = self._search_all_prints(query)
+        unique = {}
+        for data in prints:
+            if (data.get("layout") not in ("token", "double_faced_token", "emblem")
+                    and not str(data.get("type_line", "")).startswith(("Token", "Emblem"))):
+                continue
+            if not _names_match(data, clean) or not data.get("set") or data.get("collector_number") is None:
+                continue
+            unique.setdefault(_signature(data), data)
+        if not unique:
+            raise ValueError(f"No se encontró la ficha {name}. Usa una referencia exacta o custom: {name} para subir tu imagen.")
+        if len(unique) > 1:
+            choices = "; ".join(f"{_reference(c)} ({c.get('power', '')}/{c.get('toughness', '')} {c.get('oracle_text') or ''})" for c in list(unique.values())[:12])
+            raise ValueError(f"Ficha ambigua: {name}. Elige una referencia exacta: {choices}")
+        data = next(iter(unique.values()))
+        return DeckCard(name=_reference(data), quantity=1,
+                        art=f"scryfall:{data['set']}:{data['collector_number']}",
+                        requires_back=data.get("layout") == "double_faced_token")
+
     def preferred_new_card(self, card, preference):
         """Choose a new single-face image without honoring imported art edition.
 
