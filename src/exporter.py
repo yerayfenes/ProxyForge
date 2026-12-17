@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import re
+import time
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
@@ -15,8 +17,8 @@ from PIL import Image
 
 from .models import DeckCard, ResolvedCard
 from .parser import FILE_ART_PREFIX, format_deck, is_file_art
-from .pdf import PdfWriter, ToneAdjustment, draw_image_ops, line_ops
-from .padding import analyze_padding
+from .pdf import PdfWriter, ToneAdjustment, draw_image_ops, line_ops, _image_object_from_source
+from .padding import analyze_padding, measure_padding
 from .strategies.base import TCGStrategy
 
 logger = logging.getLogger(__name__)
@@ -134,6 +136,10 @@ class Exporter:
         self.page_margin_mm = page_margin_mm
         self.card_gap_mm = SORIANO_GAP_MM if soriano else card_gap_mm
         self.soriano = soriano
+        try:
+            self.pdf_workers = max(1, min(8, int(os.environ.get("PROXYFORGE_PDF_WORKERS", "4"))))
+        except ValueError:
+            self.pdf_workers = 4
         self.shared_images_dir = shared_images_dir
         # Striped locks keep two workers from writing the same cached face.
         self._image_locks = [Lock() for _ in range(128)]
@@ -353,22 +359,27 @@ class Exporter:
             if not pairs:
                 continue
             fronts, backs = self._expand_paired_slots(pairs)
-            writer = PdfWriter(square_corners=True)
             tone = self.foil_tone if foil else None
-            for start in range(0, len(fronts), per_page):
-                for is_back, slots in ((False, fronts), (True, backs)):
-                    ops = []
-                    for index, image in enumerate(slots[start:start + per_page]):
-                        if image is None:
-                            continue
-                        col, row = index % geo.cols, index // geo.cols
-                        if is_back:
-                            col = geo.cols - 1 - col
-                        ops.append(self._card_ops(writer, geo, image, col, row, tone))
-                    ops.append(crop_marks)
-                    writer.add_page(geo.page_w, geo.page_h, "\n".join(ops))
             path = deck_dir / f"{prefix}soriano_{deck_name}.pdf"
-            writer.save(path)
+            started = time.monotonic()
+            unique = list(dict.fromkeys(p for p in fronts + backs if p is not None))
+            logger.info("Preparing %d unique print images with %d workers", len(unique), self.pdf_workers)
+            with PdfWriter(square_corners=True, stream_path=path) as writer:
+                geometry = self._prepare_print_images(writer, unique, tone)
+                for start in range(0, len(fronts), per_page):
+                    for is_back, slots in ((False, fronts), (True, backs)):
+                        ops = []
+                        for index, image in enumerate(slots[start:start + per_page]):
+                            if image is None:
+                                continue
+                            col, row = index % geo.cols, index // geo.cols
+                            if is_back:
+                                col = geo.cols - 1 - col
+                            ops.append(self._card_ops(writer, geo, image, col, row, tone, geometry))
+                        ops.append(crop_marks)
+                        writer.add_page(geo.page_w, geo.page_h, "\n".join(ops))
+                writer.save(path)
+            logger.info("PDF ready: %.1f MiB in %.2fs", path.stat().st_size/1048576, time.monotonic()-started)
             paths.append(path)
         if not paths:
             raise RuntimeError("No images available to build the PDF.")
@@ -930,6 +941,31 @@ class Exporter:
         rows = max(1, int((usable_h + self.card_gap_mm) // cell_h))
         return cols, rows
 
+    def _prepare_print_images(self, writer, paths, tone):
+        """Decode each source once, register images in deterministic order.
+
+        Small batches bound memory even for 1200 DPI cards. Only the main
+        thread writes PDF objects; compressed images are streamed to disk.
+        """
+        def prepare(path):
+            with Image.open(path) as source:
+                bleed = _bleed_from_dimensions(*source.size)
+                zoom = measure_padding(source, bleed).zoom
+                size = self._image_size(bleed)
+                body = _image_object_from_source(path, source, size, tone, True)
+                return bleed, zoom, size, body
+
+        geometry = {}
+        with ThreadPoolExecutor(max_workers=self.pdf_workers) as pool:
+            for start in range(0, len(paths), self.pdf_workers):
+                batch = paths[start:start+self.pdf_workers]
+                for path, (bleed, zoom, size, body) in zip(batch, pool.map(prepare, batch)):
+                    writer.add_prepared_image(path, body, size, tone)
+                    geometry[path] = (bleed, zoom)
+                if start + len(batch) == len(paths) or (start+len(batch)) % 32 == 0:
+                    logger.info("Print images prepared: %d/%d", start+len(batch), len(paths))
+        return geometry
+
     def _card_ops(
         self,
         writer: PdfWriter,
@@ -938,6 +974,7 @@ class Exporter:
         col: int,
         row: int,
         tone: ToneAdjustment | None = None,
+        image_geometry=None,
     ) -> str:
         """Operators placing one card in grid slot ``(col, row)`` with bleed.
 
@@ -951,11 +988,14 @@ class Exporter:
         (where the crop marks point) coincides exactly with the visible
         card edge.
         """
-        source_bleed_mm = _source_bleed_mm(slot_path)
+        if image_geometry is not None:
+            source_bleed_mm, zoom = image_geometry[slot_path]
+        else:
+            source_bleed_mm = _source_bleed_mm(slot_path)
+            zoom = analyze_padding(slot_path, source_bleed_mm).zoom if self.soriano else 1.0
         name = writer.add_image(slot_path, self._image_size(source_bleed_mm), tone)
         w, h, b = geo.card_w, geo.card_h, geo.bleed
         s = _mm_to_pt(source_bleed_mm)
-        zoom = analyze_padding(slot_path, source_bleed_mm).zoom if self.soriano else 1.0
         x = geo.start_x + col * (w + geo.gap)
         # PDF user space starts at the bottom-left corner of the page.
         y = geo.page_h - (geo.start_y + row * (h + geo.gap)) - h
@@ -1103,6 +1143,10 @@ def _source_bleed_mm(image_path: Path) -> float:
             width, height = image.size
     except OSError:
         return 0.0
+    return _bleed_from_dimensions(width, height)
+
+
+def _bleed_from_dimensions(width, height):
     px_per_mm = (height - width) / (CARD_HEIGHT_MM - CARD_WIDTH_MM)
     if px_per_mm <= 0:
         return 0.0
