@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import re
+import shutil
 from pathlib import Path
 from uuid import uuid4
 
@@ -29,8 +30,10 @@ class Soriano:
         self.store = ProjectStore(self.output / "projects")
         self.images.mkdir(parents=True, exist_ok=True)
         self.strategy = strategy if strategy is not None else MTGStrategy()
+        self.cache = self.output / "images"
+        self.cache.mkdir(parents=True, exist_ok=True)
         self.exporter = Exporter(
-            self.strategy, str(self.output / "mtg"), soriano=True,
+            self.strategy, str(self.output / "mtg"), soriano=True, shared_images_dir=self.cache,
             strategy_factory=lambda name: LocalStrategy(str(self.images))
             if name == "local" else self.strategy,
         )
@@ -46,6 +49,38 @@ class Soriano:
             draw.text((744, 960), "PLAYTEST", font=font, anchor="mm", fill="#e5d5b5")
             draw.text((744, 1120), "PROXY", font=font, anchor="mm", fill="#e5d5b5")
             image.save(self.default)
+        self.migrate_images()
+
+    def migrate_images(self):
+        """Copy old project images to the shared cache without network calls.
+        Leave legacy files intact as a backup; conflicts retain both versions.
+        """
+        for project in self.store.list():
+            changed = False
+            for i, item in enumerate(project.resolved):
+                updates = {}
+                card = item.card
+                for face, old in (("front_path", item.front_path), ("back_path", item.back_path)):
+                    if not old or not old.is_file() or old.parent.resolve() == self.cache.resolve():
+                        continue
+                    if face == "front_path":
+                        key = self.exporter.cache_key(card.tcg, card.name, card.art)
+                    elif card.back_name:
+                        key = self.exporter.cache_key(card.tcg, card.back_name, card.back_art)
+                    else:
+                        key = self.exporter.cache_key(card.tcg, card.name, card.art, automatic_back=True)
+                    target = self.cache / (key + ".png")
+                    if target.is_file() and target.read_bytes() != old.read_bytes():
+                        digest = hashlib.sha256(old.read_bytes()).hexdigest()[:16]
+                        target = self.cache / (key + "-" + digest + ".png")
+                    if not target.is_file():
+                        shutil.copyfile(old, target)
+                    updates[face] = target
+                if updates:
+                    project.resolved[i] = item.model_copy(update=updates)
+                    changed = True
+            if changed:
+                self.store.save(project)
 
     def get(self, pid):
         if not re.fullmatch(r"[a-f0-9]{32}", pid):
@@ -80,6 +115,10 @@ class Soriano:
         cards = parse_deck_text(text)
         if not cards or any(c.tcg not in (None, "mtg") or c.sheet for c in cards):
             raise ValueError("Introduce una lista de Magic válida.")
+        for card in cards:
+            for art in (card.art, card.back_art):
+                if art and art.startswith("file:") and art[5:] not in self.backs():
+                    raise ValueError("Imagen local no válida.")
         cards = [c.model_copy(update={"foil": False, "back_foil": False}) for c in cards]
         count = len(cards)
         warnings = []
