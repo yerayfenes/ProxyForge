@@ -14,6 +14,7 @@ from PIL import Image
 from .models import DeckCard, ResolvedCard
 from .parser import FILE_ART_PREFIX, format_deck, is_file_art
 from .pdf import PdfWriter, ToneAdjustment, draw_image_ops, line_ops
+from .padding import analyze_padding
 from .strategies.base import TCGStrategy
 
 logger = logging.getLogger(__name__)
@@ -936,27 +937,31 @@ class Exporter:
         name = writer.add_image(slot_path, self._image_size(source_bleed_mm), tone)
         w, h, b = geo.card_w, geo.card_h, geo.bleed
         s = _mm_to_pt(source_bleed_mm)
+        zoom = analyze_padding(slot_path, source_bleed_mm).zoom if self.soriano else 1.0
         x = geo.start_x + col * (w + geo.gap)
         # PDF user space starts at the bottom-left corner of the page.
         y = geo.page_h - (geo.start_y + row * (h + geo.gap)) - h
         # The whole image (card + source bleed) spans iw x ih points.
-        iw, ih = w + 2 * s, h + 2 * s
-        if s >= b:
-            return draw_image_ops(name, (iw, 0, 0, ih, x - s, y - s), (x - b, y - b, w + 2 * b, h + 2 * b))
+        iw, ih = (w + 2 * s) * zoom, (h + 2 * s) * zoom
+        # Uniform zoom uses only PDF transforms: source pixels stay untouched.
+        # The trim and outer bleed remain fixed, irrespective of the artwork.
+        sx, sy = (iw - w) / 2, (ih - h) / 2
+        if sx + 1e-8 >= b and sy + 1e-8 >= b:
+            return draw_image_ops(name, (iw, 0, 0, ih, x - sx, y - sy), (x - b, y - b, w + 2 * b, h + 2 * b))
         ops: list[str] = []
         if b > 0:
             # Strips reach _BLEED_OVERLAP_PT under the card so no hairline
             # gap shows between them; the card itself is drawn on top.
             # Mirroring around an edge at c maps the image origin to 2c - origin.
             o = _BLEED_OVERLAP_PT
-            left, right = x + s, x + 2 * w + s
-            bottom, top = y + s, y + 2 * h + s
+            left, right = x + sx, x + 2 * w + sx
+            bottom, top = y + sy, y + 2 * h + sy
             strips = (
                 # (clip x, clip y, clip w, clip h), (a, d, e, f) of [a 0 0 d e f]
-                ((x - b, y, b + o, h), (-iw, ih, left, y - s)),  # left, mirrored X
-                ((x + w - o, y, b + o, h), (-iw, ih, right, y - s)),  # right
-                ((x, y - b, w, b + o), (iw, -ih, x - s, bottom)),  # bottom, mirrored Y
-                ((x, y + h - o, w, b + o), (iw, -ih, x - s, top)),  # top
+                ((x - b, y, b + o, h), (-iw, ih, left, y - sy)),  # left, mirrored X
+                ((x + w - o, y, b + o, h), (-iw, ih, right, y - sy)),  # right
+                ((x, y - b, w, b + o), (iw, -ih, x - sx, bottom)),  # bottom, mirrored Y
+                ((x, y + h - o, w, b + o), (iw, -ih, x - sx, top)),  # top
                 ((x - b, y - b, b + o, b + o), (-iw, -ih, left, bottom)),  # corners: both
                 ((x + w - o, y - b, b + o, b + o), (-iw, -ih, right, bottom)),
                 ((x - b, y + h - o, b + o, b + o), (-iw, -ih, left, top)),
@@ -964,8 +969,8 @@ class Exporter:
             )
             for clip, (a, d, e, f) in strips:
                 ops.append(draw_image_ops(name, (a, 0, 0, d, e, f), clip))
-        card_clip = (x, y, w, h) if s > 0 else None
-        ops.append(draw_image_ops(name, (iw, 0, 0, ih, x - s, y - s), card_clip))
+        card_clip = (x, y, w, h) if s > 0 or zoom > 1 else None
+        ops.append(draw_image_ops(name, (iw, 0, 0, ih, x - sx, y - sy), card_clip))
         return "\n".join(ops)
 
     def _crop_mark_ops(self, geo: _Geometry, cells: Iterable[tuple[int, int]]) -> str:
