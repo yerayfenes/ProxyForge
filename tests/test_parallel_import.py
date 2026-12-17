@@ -142,3 +142,41 @@ def test_dfc_download_failure_blocks_export_even_with_common_back(tmp_path, monk
     assert p.resolved[0].back_path is None
     with pytest.raises(ValueError,match="reverso propio"):
         app.order([p.id])
+
+
+@pytest.mark.parametrize("layout", ["modal_dfc", "double_faced_token", "reversible_card"])
+def test_other_physical_double_face_layouts(monkeypatch, layout):
+    from src.models import DeckCard
+    strategy = MTGStrategy()
+    data = {"name":"Front // Back","set":"mid","collector_number":"42","layout":layout,
+            "card_faces":[{"name":"Front","image_uris":{"png":"https://example.com/front.png"}},
+                          {"name":"Back","image_uris":{"png":"https://example.com/back.png"}}]}
+    monkeypatch.setattr(strategy,"_resolve_card",lambda *args:data)
+    verified = strategy.soriano_faces(DeckCard(name="Front (mid) 42",quantity=1))
+    assert verified.requires_back
+    assert verified.art == "scryfall:mid:42"
+    assert verified.back_name is None
+
+
+def test_parallel_dpi_upgrade_falls_back_and_keeps_manual_choices(tmp_path):
+    from src.models import ArtOption
+    class Upgrade(FakeStrategy):
+        def list_art_options(self,name):
+            return [ArtOption(value="mpc:highest",label="MPC · 1200 DPI",image_url="https://example.com/a"),
+                    ArtOption(value="mpc:second",label="MPC · 800 DPI",image_url="https://example.com/b")]
+        def fetch_card_image(self,name,path,art=None):
+            if art == "mpc:highest":
+                return False
+            if art == "mpc:second":
+                Image.new("RGB",(1890,2640),"orange").save(path)
+                return True
+            return super().fetch_card_image(name,path,art)
+    app = Soriano(tmp_path,Upgrade())
+    p = app.add(text="1 Bolt\n1 Plains",tokens=False)
+    app.selections["plains"]["manual"] = True
+    previous = p.resolved[1].card.art
+    app.scan_batch(p,[0,1],best=True)
+    p = app.get(p.id)
+    assert p.resolved[0].card.art == "mpc:second"
+    assert p.resolved[1].card.art == previous
+    assert app.selections["plains"]["manual"]
