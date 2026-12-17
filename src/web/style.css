@@ -86,3 +86,10 @@ footer {text-align:center;padding:10px 20px 25px}
 [hidden] {display:none!important}
 @media(max-width:850px) {main{grid-template-columns:1fr;padding:12px}header{padding:18px}header .format{display:none}.grid{grid-template-columns:repeat(auto-fill,minmax(145px,1fr))}}
 @media(prefers-reduced-motion:reduce) {* {transition:none!important}}
+
+.lookup-editor {background:var(--subtle);border:1px solid var(--line);border-radius:11px;padding:14px;margin:12px 0 16px}
+.lookup-editor #original-reference {font-weight:600;overflow-wrap:anywhere;margin-bottom:4px}
+.lookup-editor #lookup-form {align-items:center}
+.lookup-editor #lookup-form label {min-width:180px}
+.lookup-editor .lookup-help {color:var(--muted);font-size:12px;margin:10px 0 0}
+.lookup-editor .actions {margin-top:5px}
