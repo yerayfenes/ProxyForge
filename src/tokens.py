@@ -158,3 +158,49 @@ def discover_tokens(cards, client=None):
         result.append(DeckCard(name=_reference(card), quantity=qty,
                                back_name=_reference(other)))
     return result, list(dict.fromkeys(warnings))
+
+
+def custom_token_name(name):
+    """Explicit local-only token identity, including rules/stats in its label."""
+    return bool(name and name.casefold().startswith("custom:"))
+
+
+def parse_token_list(text):
+    """One reference per line; optional positive quantity; slashes are literal."""
+    if not isinstance(text, str) or len(text) > 40000:
+        raise ValueError("Lista de fichas no válida.")
+    result = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        match = re.fullmatch(r"(\d+)\s+(.+)", line)
+        quantity, name = (int(match[1]), match[2].strip()) if match else (1, line)
+        if not 1 <= quantity <= 999 or len(name) > 250 or any(ord(c) < 32 for c in name):
+            raise ValueError(f"Ficha o cantidad no válida: {line}")
+        if custom_token_name(name):
+            label = name.split(":", 1)[1].strip()
+            if not label:
+                raise ValueError("Escribe un nombre después de custom:.")
+            name = "custom: " + label
+        result.append((name, quantity))
+    if len(result) > 200 or sum(q for _, q in result) > 3000:
+        raise ValueError("Máximo 200 líneas y 3000 fichas.")
+    return result
+
+
+def pair_token_entries(entries):
+    """Preserve every requested front; use only other requested single faces.
+
+    True physical two-face tokens are atomic. Pair after resolving independent
+    faces, so a failed image never silently becomes a common reverse.
+    """
+    singles = [item for item in entries if not item.card.requires_back]
+    result = []
+    for i, item in enumerate(singles):
+        other = singles[(i + 1) % len(singles)]
+        card = item.card.model_copy(update={
+            "back_name": other.card.name, "back_art": other.card.art,
+            "back_search_name": other.card.search_name, "front_only": False})
+        result.append(item.model_copy(update={"card": card, "back_path": other.front_path}))
+    return [item for item in entries if item.card.requires_back] + result
