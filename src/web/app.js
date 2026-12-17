@@ -271,6 +271,60 @@ $("quality-filter").onchange=()=>{if(current)drawCards();};
 $("scan-all").onclick=()=>run(()=>scanProjects([current.id],true,false),"Buscando todas las versiones…");
 $("best-all").onclick=()=>run(()=>scanProjects([current.id],false,true,{[current.id]:current.entries.filter(c=>!c.front).map(c=>c.index)}),"Buscando artes faltantes…");
 $("scan-stop").onclick=()=>{stopScan=true;};
+let styleScope=[];
+async function openStyleReplacement(all){
+  styleScope=all?projects.filter(p=>p.kind!=="custom_tokens").map(p=>p.id):(current&&current.kind!=="custom_tokens"?[current.id]:[]);
+  if(!styleScope.length)throw new Error("No hay mazos para actualizar.");
+  const style=await api("/api/art-style");
+  $("replace-style-scope").textContent=all?"Toda la colección · "+styleScope.length+" mazos":current.name;
+  $("replace-style-description").textContent="Estilo: "+(style.source?style.source+" · ":"")+(style.frame==="full-art"?"Full art":"Marco clásico");
+  $("allow-similar").checked=false;
+  $("replace-style-dialog").showModal();
+}
+$("replace-library").onclick=()=>run(()=>openStyleReplacement(true),"Preparando sustitución…");
+$("replace-project").onclick=()=>run(()=>openStyleReplacement(false),"Preparando sustitución…");
+$("cancel-style").onclick=()=>$("replace-style-dialog").close();
+$("confirm-style").onclick=()=>run(async()=>{
+  const similar=$("allow-similar").checked, ids=[...styleScope];
+  $("replace-style-dialog").close();
+  if(!current||current.kind==="custom_tokens")await openProject(ids[0]);
+  const groups=[],seen=new Set();
+  for(const id of ids){
+    const p=await api("/api/projects/"+id);
+    const entries=p.entries.filter(c=>{
+      if(c.token||c.excluded||c.requires_back||c.back_name||!c.front||(c.art||"").startsWith("file:"))return false;
+      const key=c.name.normalize("NFC").replace(/\s*\([^)]+\)(?:\s+\S+)?\s*$/,"").trim().replace(/\s+/g," ").toLocaleLowerCase();
+      if(seen.has(key))return false;
+      seen.add(key);return true;
+    });
+    groups.push([id,p.name,entries]);
+  }
+  const total=groups.reduce((n,g)=>n+g[2].length,0), counts={replaced:0,unchanged:0,no_match:0,failed:0,skipped:0};
+  const bar=$("scan-progress");bar.hidden=false;bar.max=Math.max(1,total);bar.value=0;
+  stopScan=false;$("scan-stop").hidden=false;
+  let done=0;
+  try{
+    outer:for(const [id,name,entries] of groups){
+      for(let i=0;i<entries.length;i+=24){
+        if(stopScan)break outer;
+        const batch=entries.slice(i,i+24);
+        $("scan-status").textContent=done+"/"+total+" · "+name+" · aplicando estilo preferido";
+        try{
+          const r=await api("/api/projects/"+id+"/replace-style",{indexes:batch.map(c=>c.index),confirm:true,allow_similar:similar});
+          for(const k of Object.keys(counts))counts[k]+=r[k]||0;
+          for(const error of r.errors)console.warn(error);
+        }catch(e){counts.failed+=batch.length;console.warn(e);}
+        done+=batch.length;bar.value=done;
+      }
+    }
+  }finally{
+    $("scan-stop").hidden=true;
+    $("scan-status").textContent=(stopScan?"Sustitución detenida":"Sustitución terminada")+" · "+done+"/"+total+" · "+counts.replaced+" sustituidas · "+counts.unchanged+" ya coinciden · "+counts.no_match+" sin coincidencia · "+counts.failed+" fallidas · "+counts.skipped+" omitidas";
+    imageRevision++;invalidate();await refresh();
+    if(current){current=await api("/api/projects/"+current.id);await drawDetail();}
+  }
+},"Aplicando estilo a imágenes existentes…");
+
 $("reduce-tokens").onclick=()=>{if(confirm("¿Reducir las cantidades de fichas reconocidas según los generadores del mazo? Se conservan las imágenes, los reversos y las fichas excluidas."))run(()=>update("/reduce-tokens",{confirm:true}),"Calculando cantidades de fichas…");};
 $("token-form").onsubmit=e=>{e.preventDefault();run(async()=>{await update("/tokens",{name:$("token-name").value,back:$("token-back").value,quantity:Number($("token-qty").value)});$("token-form").reset();},"Añadiendo ficha…");};
 $("close-art").onclick=()=>$("art-dialog").close();
