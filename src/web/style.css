@@ -103,3 +103,5 @@ footer {text-align:center;padding:10px 20px 25px}
 button.danger {background:var(--error-bg);color:var(--error);border:1px solid var(--error)}
 button.danger:hover {background:var(--error);color:var(--panel)}
 #remove-dialog {max-width:520px}
+
+.card .padding-note,#back-padding {color:var(--good);display:block;font-size:12px;overflow-wrap:anywhere}
