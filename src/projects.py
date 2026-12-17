@@ -59,6 +59,15 @@ class ProjectStore:
         finally:
             Path(tmp).unlink(missing_ok=True)
 
+    def remove(self, project: Project) -> None:
+        """Remove from the active library; keep a recoverable metadata snapshot."""
+        source = self.folder / (project.id + ".json")
+        archive = self.folder.parent / "deleted-projects"
+        archive.mkdir(parents=True, exist_ok=True)
+        if not source.is_file():
+            raise ValueError("Proyecto no encontrado.")
+        os.replace(source, archive / source.name)
+
     def list(self) -> list[Project]:
         return sorted(
             (Project.model_validate_json(p.read_text(encoding="utf-8"))
