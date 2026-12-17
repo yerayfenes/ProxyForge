@@ -216,8 +216,13 @@ def _image_object(
     """
     with Image.open(path) as src:
         src.load()
-        if square_corners and ("A" in src.getbands() or "transparency" in src.info):
-            src = _square_alpha_corners(src)
+        if square_corners:
+            if "A" in src.getbands() or "transparency" in src.info:
+                src = _square_alpha_corners(src)
+            else:
+                corrected = _square_white_corners(src)
+                if corrected is not None:
+                    src = corrected
         resample = size is not None and src.size != size
         if tone is not None and not resample:
             return _png_image_object(tone.apply(src))
@@ -274,6 +279,51 @@ def _square_alpha_corners(source: Image.Image) -> Image.Image:
             if pixels[x, y][3] < 255:
                 out[x, y] = rgb.getpixel((left if x < width / 2 else right, y))
     return result
+
+
+def _square_white_corners(source: Image.Image) -> Image.Image | None:
+    """Conservatively repair opaque white cutouts against a dark card frame.
+
+    Only small, corner-connected near-white regions fully contained within
+    a 4% patch and surrounded by a dark border qualify. Leave ambiguous
+    white/borderless artwork and already-square scans alone.
+    """
+    rgb = source.convert("RGB")
+    w, h = rgb.size
+    radius = max(2, round(min(w, h) * 0.04))
+    if min(w, h) < 20:
+        return None
+    changed = False
+    for flip_x, flip_y in ((False, False), (True, False), (False, True), (True, True)):
+        def point(x, y):
+            return (w - 1 - x if flip_x else x, h - 1 - y if flip_y else y)
+        def pixel(x, y):
+            return rgb.getpixel(point(x, y))
+        def white(value):
+            return min(value) >= 220 and max(value) - min(value) <= 35
+        if not white(pixel(0, 0)):
+            continue
+        border = [pixel(radius, 0), pixel(0, radius), pixel(radius, radius)]
+        if not all(max(c) < 100 for c in border):
+            continue
+        todo, region = [(0, 0)], set()
+        escaped = False
+        while todo:
+            x, y = todo.pop()
+            if (x, y) in region or not white(pixel(x, y)):
+                continue
+            region.add((x, y))
+            if x == radius or y == radius:
+                escaped = True
+                break
+            todo.extend((nx, ny) for nx, ny in ((x+1,y),(x-1,y),(x,y+1),(x,y-1))
+                        if 0 <= nx <= radius and 0 <= ny <= radius)
+        if escaped or len(region) < 3:
+            continue
+        for x, y in region:
+            rgb.putpixel(point(x, y), border[0] if x >= y else border[1])
+        changed = True
+    return rgb if changed else None
 
 
 def _jpeg_image_object(data: bytes, size: tuple[int, int], mode: str) -> bytes:
