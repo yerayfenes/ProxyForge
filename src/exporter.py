@@ -57,6 +57,9 @@ PAGE_HEIGHT_MM = 297.0
 PAGE_MARGIN_MM = 5.0
 # Gutter (separation) between adjacent cards: 3 mm of clean white paper.
 CARD_GAP_MM = 3.0
+# Soriano: two independent 2 mm bleeds plus 1 mm clearance.
+SORIANO_BLEED_MM = 2.0
+SORIANO_GAP_MM = 5.0
 
 
 class Exporter:
@@ -126,10 +129,10 @@ class Exporter:
         self.page_width_mm = page_width_mm
         self.page_height_mm = page_height_mm
         self.page_margin_mm = page_margin_mm
-        self.card_gap_mm = 5.0 if soriano else card_gap_mm
+        self.card_gap_mm = SORIANO_GAP_MM if soriano else card_gap_mm
         self.soriano = soriano
         self.shared_images_dir = shared_images_dir
-        self.bleed_mm = 2.0 if soriano else BLEED_MM
+        self.bleed_mm = SORIANO_BLEED_MM if soriano else BLEED_MM
         self.target_dpi = target_dpi
         self.foil_tone = foil_tone
         self.default_back = default_back
@@ -319,6 +322,7 @@ class Exporter:
                 )
 
         geo = self._page_geometry()
+        self._validate_soriano_geometry(geo)
         per_page = geo.cols * geo.rows
         # The same trim grid on every page, even when the last sheet is partial.
         cells = [(c, r) for r in range(geo.rows) for c in range(geo.cols)]
@@ -714,6 +718,18 @@ class Exporter:
             start_x=(page_w - block_w) / 2,
             start_y=(page_h - block_h) / 2,
         )
+
+    @staticmethod
+    def _validate_soriano_geometry(geo: _Geometry) -> None:
+        """Reject layouts that silently shrink bleed or clip guillotine marks."""
+        tolerance = 1e-6
+        if geo.bleed + tolerance < _mm_to_pt(SORIANO_BLEED_MM):
+            raise ValueError("Soriano requires at least 2 mm of bleed on each side.")
+        if geo.gap + tolerance < 2 * geo.bleed:
+            raise ValueError("Soriano requires independent, non-overlapping bleed areas.")
+        required_margin = geo.bleed + _mm_to_pt(CROP_MARK_LENGTH_MM + CROP_MARK_THICKNESS_MM / 2)
+        if min(geo.start_x, geo.start_y) + tolerance < required_margin:
+            raise ValueError("Soriano crop marks must fit inside the paper margins.")
 
     def _image_size(self, source_bleed_mm: float) -> tuple[int, int] | None:
         """Pixel size cards are resampled to (``None`` = source pixels).
