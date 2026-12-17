@@ -93,3 +93,9 @@ footer {text-align:center;padding:10px 20px 25px}
 .lookup-editor #lookup-form label {min-width:180px}
 .lookup-editor .lookup-help {color:var(--muted);font-size:12px;margin:10px 0 0}
 .lookup-editor .actions {margin-top:5px}
+
+.custom-faces {display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;width:100%}
+.upload-face {display:block;border:1px dashed var(--line);border-radius:10px;padding:12px;margin:0;background:var(--panel)}
+.upload-face img {display:block;width:auto;max-width:100%;height:160px;object-fit:contain;margin:10px auto 0;border-radius:5px}
+#new-custom {margin-bottom:12px}
+#new-custom-dialog {max-width:520px}
