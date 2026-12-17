@@ -280,19 +280,24 @@ class MTGStrategy(TCGStrategy):
         clean = _parse_card_reference(card.name)[0]
         options = [o for c in self._mpc_ranked_cards(clean)
                    if not _is_mpc_stand_in(c) and (o := _mpc_art_option(c)) is not None]
-        if options:
-            best = max(options, key=lambda o: style_rank(o, preference))
-            if style_rank(best, preference)[:2] == (True, True):
-                return checked.model_copy(update={"art": best.value})
+        best = max(options, key=lambda o: style_rank(o, preference), default=None)
+        if best and style_rank(best, preference)[:3] == (True, True, True):
+            return checked.model_copy(update={"art": best.value})
         # Search English official alternatives, independently of imported set.
+        # Only do this extra lookup when MPC has no matching readable frame.
         prints = self._search_all_prints(f'!"{clean}" lang:en')
         candidates = [(o, c) for c in prints if _names_match(c, clean)
                       and c.get("lang", "en") == "en"
                       and (o := _art_option(c)) is not None]
         if candidates:
             option, data = max(candidates, key=lambda pair: style_rank(pair[0], preference))
-            self._card_cache[(_normalize(card.name), option.value)] = data
-            return checked.model_copy(update={"art": "scryfall:" + option.value})
+            if best is None or style_rank(option, preference) > style_rank(best, preference):
+                self._card_cache[(_normalize(card.name), option.value)] = data
+                return checked.model_copy(update={"art": "scryfall:" + option.value})
+        if best and style_rank(best, preference)[:2] == (True, True):
+            return checked.model_copy(update={"art": best.value})
+        # Last resort: preserve verified metadata and use the original official
+        # printing rather than an arbitrary or non-English community proxy.
         return checked
 
     def prefetch_art_catalog(self, names):
