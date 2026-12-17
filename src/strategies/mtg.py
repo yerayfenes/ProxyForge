@@ -67,6 +67,7 @@ import json
 import logging
 import re
 import time
+from threading import Lock, RLock, local
 from pathlib import Path
 from typing import Any
 
@@ -171,7 +172,10 @@ class MTGStrategy(TCGStrategy):
         self._mpc_search_cache: dict[str, list[str]] = {}
         self._mpc_card_cache: dict[str, dict[str, Any] | None] = {}
         self._mpc_dfc_pairs: dict[str, str] | None = None
-        self._session = requests.Session()
+        self._sessions = local()
+        self._session_override = None
+        self._api_lock = Lock()
+        self._mpc_lock = RLock()
         self._session.headers.update(
             {
                 # Scryfall asks for an identifying User-Agent and an Accept header.
@@ -183,6 +187,33 @@ class MTGStrategy(TCGStrategy):
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+    @property
+    def _session(self):
+        # Requests sessions own connection pools and mutable cookie jars.
+        # Each worker gets its own, while request pacing is shared.
+        if self._session_override is not None:
+            return self._session_override
+        session = getattr(self._sessions, "session", None)
+        if session is None:
+            session = requests.Session()
+            session.headers.update({"User-Agent": "tgc-card-image-downloader/1.0",
+                                    "Accept": "application/json"})
+            self._sessions.session = session
+        return session
+
+    @_session.setter
+    def _session(self, value):
+        # Preserve the injectable HTTP test client used by existing tests.
+        self._session_override = value
+
+    def prefetch_art_catalog(self, names):
+        """Prime MPC's batched search and document cache for a gallery scan."""
+        clean = list(dict.fromkeys(_parse_card_reference(n)[0] for n in names))
+        self._mpc_search_many(clean)
+        ids = [i for name in clean for i in self._mpc_search_cache.get(_normalize(name), [])]
+        self._mpc_cards(ids)
+        self._scryfall_set_names()
+
     def soriano_faces(self, card: DeckCard) -> DeckCard | None:
         """Verify the physical faces before a common reverse may be used.
 
@@ -694,34 +725,35 @@ class MTGStrategy(TCGStrategy):
         spaced by ``mpc_min_request_interval`` and a 429 waits for the
         advertised delay before retrying.
         """
-        if self._mpc_unreachable:
-            return None
-        url = f"{self.mpc_url}{endpoint}"
-        for attempt in range(self.MPC_RATE_LIMIT_RETRIES + 1):
-            self._mpc_throttle()
-            try:
-                if method == "POST":
-                    resp = self._session.post(url, json=payload, timeout=self.timeout)
-                else:
-                    resp = self._session.get(url, timeout=self.timeout)
-            except requests.RequestException as exc:
-                logger.warning("MPC Autofill request to %s failed: %s", endpoint, exc)
-                if isinstance(exc, (requests.ConnectionError, requests.Timeout)):
-                    # Host unreachable: don't wait out the timeout on every card.
-                    self._mpc_unreachable = True
-                    logger.warning("MPC Autofill unreachable; using Scryfall only for this run")
+        with self._mpc_lock:
+            if self._mpc_unreachable:
                 return None
-            if resp.status_code != 429 or attempt == self.MPC_RATE_LIMIT_RETRIES:
-                return resp
-            retry_after = min(
-                _parse_retry_after(resp.headers.get("Retry-After"), self.MPC_RATE_LIMIT_RETRY_SECONDS),
-                self.MPC_MAX_RETRY_SECONDS,
-            )
-            logger.warning(
-                "MPC Autofill rate limit hit for %s; retrying in %.0fs", endpoint, retry_after
-            )
-            time.sleep(retry_after)
-        return None
+            url = f"{self.mpc_url}{endpoint}"
+            for attempt in range(self.MPC_RATE_LIMIT_RETRIES + 1):
+                self._mpc_throttle()
+                try:
+                    if method == "POST":
+                        resp = self._session.post(url, json=payload, timeout=self.timeout)
+                    else:
+                        resp = self._session.get(url, timeout=self.timeout)
+                except requests.RequestException as exc:
+                    logger.warning("MPC Autofill request to %s failed: %s", endpoint, exc)
+                    if isinstance(exc, (requests.ConnectionError, requests.Timeout)):
+                        # Host unreachable: don't wait out the timeout on every card.
+                        self._mpc_unreachable = True
+                        logger.warning("MPC Autofill unreachable; using Scryfall only for this run")
+                    return None
+                if resp.status_code != 429 or attempt == self.MPC_RATE_LIMIT_RETRIES:
+                    return resp
+                retry_after = min(
+                    _parse_retry_after(resp.headers.get("Retry-After"), self.MPC_RATE_LIMIT_RETRY_SECONDS),
+                    self.MPC_MAX_RETRY_SECONDS,
+                )
+                logger.warning(
+                    "MPC Autofill rate limit hit for %s; retrying in %.0fs", endpoint, retry_after
+                )
+                time.sleep(retry_after)
+            return None
 
     def _mpc_throttle(self) -> None:
         """Enforce the minimum interval between MPC Autofill requests."""
@@ -1184,10 +1216,11 @@ class MTGStrategy(TCGStrategy):
         """Enforce the minimum interval between Scryfall API requests."""
         if self.min_request_interval <= 0:
             return
-        wait = self.min_request_interval - (time.monotonic() - self._last_request_at)
-        if wait > 0:
-            time.sleep(wait)
-        self._last_request_at = time.monotonic()
+        with self._api_lock:
+            wait = self.min_request_interval - (time.monotonic() - self._last_request_at)
+            if wait > 0:
+                time.sleep(wait)
+            self._last_request_at = time.monotonic()
 
     def _api_get(self, endpoint: str, params: dict[str, str]) -> dict[str, Any] | None:
         """GET a Scryfall API endpoint, honoring rate limits and 429s."""
@@ -1202,6 +1235,8 @@ class MTGStrategy(TCGStrategy):
             logger.warning(
                 "Scryfall rate limit hit for %s; retrying in %.1fs", endpoint, retry_after
             )
+            with self._api_lock:
+                self._last_request_at = max(self._last_request_at, time.monotonic() + retry_after - self.min_request_interval)
             time.sleep(retry_after)
             resp = self._send_api_request(url, params)
             if resp is None:
