@@ -23,6 +23,14 @@ docker compose up --build
 
 Docker exposes the local web app only on 127.0.0.1:8501. This is a trusted local-user application, not a public hosted service.
 
+## PDF generation and download
+
+The Soriano order button starts the download automatically after the PDF is ready. If the browser blocks it, use the displayed download link. The server streams the PDF; it does not create a browser-side copy in memory.
+
+Print images are prepared in bounded parallel batches, then written into an atomic PDF file without reducing the original resolution. The complete file is reused when the selected projects and all source image bytes are unchanged. The cache uses actual content hashes, so replacing an image with another under the same name invalidates the order. The first export with a new rendering version is regenerated.
+
+`PROXYFORGE_PDF_WORKERS` controls image preparation (default 4, range 1–8). Set it in the Compose environment or `.env` file before recreating the web container. Use fewer workers on low-memory Docker installations; with ample RAM, try 6 or 8. This does not change PDF resolution, crop marks, bleed or duplex alignment. Follow generation progress with `docker compose logs -f web`.
+
 ## Edit a deck's token list
 
 Open **Fichas → Editar lista y combinar fichas** in an existing deck. The editor starts with the active token reserves (including any back-only types). Delete unwanted lines, paste new names, or specify quantities, one per line. A missing quantity defaults to one. **Quitar de la lista** on a token card opens the editor with that token removed. Save to rebuild the token section only; an empty list removes all tokens.
