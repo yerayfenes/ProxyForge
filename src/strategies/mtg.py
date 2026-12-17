@@ -206,6 +206,67 @@ class MTGStrategy(TCGStrategy):
         # Preserve the injectable HTTP test client used by existing tests.
         self._session_override = value
 
+    def prefetch_soriano_metadata(self, cards):
+        """Resolve exact printings and plain names using Scryfall collection.
+
+        A missing/failed collection item is not cached: normal name/collector
+        lookups can still recover it. Do not cache ambiguous set-only/variant
+        requests or bypass a requested language.
+        """
+        if self.language:
+            return
+        requests_by_id = {}
+        for card in cards:
+            art = card.art
+            if _mpc_identifier(art) is not None or (art or "").startswith("file:"):
+                art = None
+            art = _effective_art(card.name, _scryfall_art(art))
+            _, _, variant, mode = _parse_mtg_art(art)
+            if variant or mode == "base":
+                continue
+            clean, edition, number = _printing_target(card.name, art)
+            key = (_normalize(card.name), art)
+            if key in self._card_cache or (edition and not number):
+                continue
+            identifier = (edition.lower(), _collector_key(number)) if edition and number else (_normalize(clean),)
+            requests_by_id.setdefault(identifier, []).append((key, clean, edition, number))
+        identifiers = list(requests_by_id)
+        for start in range(0, len(identifiers), 75):
+            batch = identifiers[start:start+75]
+            payload = [{"set": k[0], "collector_number": requests_by_id[k][0][3]} if len(k)==2
+                       else {"name": requests_by_id[k][0][1]} for k in batch]
+            self._throttle()
+            try:
+                response = self._session.post(f"{self.api_url}/cards/collection",
+                                              json={"identifiers": payload}, timeout=self.timeout)
+                if response.status_code == 429:
+                    delay = _parse_retry_after(response.headers.get("Retry-After"), self.RATE_LIMIT_RETRY_SECONDS)
+                    with self._api_lock:
+                        self._last_request_at = max(self._last_request_at, time.monotonic() + delay - self.min_request_interval)
+                    return
+                if response.status_code != 200:
+                    continue
+                data = response.json().get("data", [])
+            except (requests.RequestException, ValueError, AttributeError):
+                continue
+            for value in data:
+                if not isinstance(value, dict):
+                    continue
+                edition, number = value.get("set"), value.get("collector_number")
+                exact = (str(edition).lower(), _collector_key(str(number)))
+                for identifier in batch:
+                    if len(identifier) == 2 and identifier != exact:
+                        continue
+                    for key, clean, want_set, want_number in requests_by_id[identifier]:
+                        if not _names_match(value, clean):
+                            continue
+                        self._card_cache[key] = value
+                        # Both physical faces subsequently use this exact
+                        # printing; reuse the same metadata instead of fetching twice.
+                        if edition and number and value.get("name"):
+                            canonical = f"{value['name']} ({edition}) {number}"
+                            self._card_cache[(_normalize(canonical), f"{edition}:{number}")] = value
+
     def prefetch_art_catalog(self, names):
         """Prime MPC's batched search and document cache for a gallery scan."""
         clean = list(dict.fromkeys(_parse_card_reference(n)[0] for n in names))
