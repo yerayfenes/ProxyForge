@@ -167,11 +167,11 @@ async function arts(append,fresh=false){
   }
   artOffset+=r.options.length;$("more").hidden=artOffset>=r.total;
 }
-async function scanProjects(ids,fresh,best){
+async function scanProjects(ids,fresh,best,scope=null){
   stopScan=false;
   $("scan-stop").hidden=false;$("scan-progress").hidden=false;
   const groups=[];
-  for(const id of ids){const p=await api("/api/projects/"+id);if(p.kind!=="custom_tokens")groups.push([id,p.name,p.entries.filter(c=>!c.excluded)]);}
+  for(const id of ids){const p=await api("/api/projects/"+id);const allowed=scope===null?null:new Set(scope[id]||[]);if(p.kind!=="custom_tokens")groups.push([id,p.name,p.entries.filter(c=>!c.excluded&&(allowed===null||allowed.has(c.index)))]);}
   const total=groups.reduce((sum,g)=>sum+g[2].length,0);
   const bar=$("scan-progress");bar.max=Math.max(1,total);bar.value=0;
   let done=0,errors=0,reset=fresh;
@@ -243,7 +243,9 @@ $("import").onclick=()=>run(async()=>{
   const r=await api("/api/import",{urls,text:$("decktext").value,name:$("name").value,tokens:$("tokens").checked});
   for(const p of r.projects)selected.add(p.id);
   invalidate();await refresh();
-  if(r.projects.length){await openProject(r.projects.at(-1).id);if($("scan-import").checked)await scanProjects(r.projects.map(p=>p.id),false,$("best-import").checked);}
+  const reused=r.projects.reduce((n,p)=>n+p.reused_entries,0), missing=r.projects.reduce((n,p)=>n+p.unique_missing_faces,0);
+  $("import-report").textContent=r.projects.length?`Banco de imágenes: ${reused} referencias reutilizadas · ${missing} búsquedas de imágenes necesarias.`:"";
+  if(r.projects.length){await openProject(r.projects.at(-1).id);const scope=Object.fromEntries(r.projects.map(p=>[p.id,p.new_indexes]));const ids=r.projects.filter(p=>p.new_indexes.length).map(p=>p.id);if($("scan-import").checked&&ids.length)await scanProjects(ids,false,$("best-import").checked,scope);}
   if(r.errors.length)throw new Error(r.errors.join("\n"));
   $("urls").value="";$("decktext").value="";
 },"Importando mazos, fichas e imágenes…");
