@@ -5,16 +5,12 @@ import argparse
 import json
 import logging
 import mimetypes
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import RLock, BoundedSemaphore
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from PIL import Image
-import io
-
 from .soriano import Soriano
-from .exporter import _source_bleed_mm
-from .padding import analyze_padding
 
 STATIC = Path(__file__).parent / "web"
 MAX_BODY = 40 * 1024 * 1024
@@ -22,6 +18,9 @@ log = logging.getLogger(__name__)
 
 
 def handler_for(app):
+    # Concurrent UI image reads; serialize stateful operations and mutations.
+    state_lock = RLock()
+    preview_slots = BoundedSemaphore(min(8, app.workers))
     class Handler(BaseHTTPRequestHandler):
         def send_bytes(self, data, kind, status=200):
             self.send_response(status)
@@ -50,24 +49,20 @@ def handler_for(app):
                     self.wfile.write(chunk)
 
         def preview(self, path, trimmed=False):
-            if not path or not path.is_file():
-                raise ValueError("Imagen no encontrada.")
-            with Image.open(path) as source:
-                im = source
-                if trimmed:
-                    bleed = _source_bleed_mm(path)
-                    zoom = analyze_padding(path, bleed).zoom
-                    w, h = im.size
-                    fw = 63 / ((63 + 2 * bleed) * zoom)
-                    fh = 88 / ((88 + 2 * bleed) * zoom)
-                    im = im.crop((round(w*(1-fw)/2), round(h*(1-fh)/2),
-                                  round(w*(1+fw)/2), round(h*(1+fh)/2)))
-                im.thumbnail((380, 530))
-                buffer = io.BytesIO()
-                im.convert("RGB").save(buffer, "JPEG", quality=88)
-            self.send_bytes(buffer.getvalue(), "image/jpeg")
+            self.send_bytes(app.previews.jpeg(path, trimmed), "image/jpeg")
 
         def do_GET(self):
+            path = urlsplit(self.path).path
+            parts = path.strip("/").split("/")
+            if path in ("/", "/app.js", "/style.css") or (
+                    len(parts) == 6 and parts[:2] == ["api", "projects"] and parts[3] == "image"):
+                with preview_slots:
+                    self._get()
+            else:
+                with state_lock:
+                    self._get()
+
+        def _get(self):
             try:
                 url = urlsplit(self.path)
                 parts = url.path.strip("/").split("/")
@@ -103,6 +98,10 @@ def handler_for(app):
                 self.json({"error": "Error interno. Consulta la terminal."}, 500)
 
         def do_POST(self):
+            with state_lock:
+                self._post()
+
+        def _post(self):
             try:
                 # The local app accepts JSON only; cross-origin browser forms
                 # cannot mutate the project library.
@@ -203,8 +202,8 @@ def main():
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     app = Soriano(args.root)
-    # Sequential access avoids races in the artwork cache and project writes.
-    with HTTPServer((args.host, args.port), handler_for(app)) as server:
+    # Handler serializes mutable state; image requests can overlap.
+    with ThreadingHTTPServer((args.host, args.port), handler_for(app)) as server:
         print(f"Magic · Soriano: http://localhost:{args.port}", flush=True)
         try:
             server.serve_forever()
