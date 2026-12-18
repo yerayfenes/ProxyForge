@@ -8,6 +8,7 @@ import mimetypes
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import RLock, BoundedSemaphore
+from contextlib import nullcontext
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -100,7 +101,7 @@ def handler_for(app, secure_cookie=True):
                 with preview_slots:
                     self._get()
             else:
-                with state_lock:
+                with (self.app.request_lock if multi else state_lock):
                     self._get()
 
         def _get(self):
@@ -145,8 +146,7 @@ def handler_for(app, secure_cookie=True):
                 self.json({"error": "Error interno. Consulta la terminal."}, 500)
 
         def do_POST(self):
-            with state_lock:
-                self._post()
+            self._post()
 
         def _post(self):
             try:
@@ -178,76 +178,79 @@ def handler_for(app, secure_cookie=True):
                     return
                 if not self.authorize():
                     return
-                if parts == ["api", "art-style"]:
-                    self.json(self.app.set_style_preference(data))
-                elif parts == ["api", "import"]:
-                    results, errors = [], []
-                    urls = data.get("urls", [])
-                    for url in dict.fromkeys(urls):
-                        try:
-                            report = {}
-                            project = self.app.add(url=url, tokens=data.get("tokens", True), report=report)
-                            results.append(dict(self.app.summary(project), **report))
-                        except Exception as exc:
-                            errors.append(f"{url}: {exc}")
-                    if data.get("text", "").strip():
-                        try:
-                            report = {}
-                            project = self.app.add(text=data["text"], name=data.get("name", "mazo"),
-                                              tokens=data.get("tokens", True), report=report)
-                            results.append(dict(self.app.summary(project), **report))
-                        except Exception as exc:
-                            errors.append(str(exc))
-                    self.json({"projects": results, "errors": errors})
-                elif parts == ["api", "custom-project"]:
-                    self.json(self.app.detail(self.app.create_token_project(data.get("name", ""))), 201)
-                elif parts == ["api", "order"]:
-                    path = self.app.order(data["ids"])
-                    self.json({"url": "/api/pdf/" + path.parent.name})
-                elif len(parts) >= 3 and parts[:2] == ["api", "projects"]:
-                    p = self.app.get(parts[2])
-                    if len(parts) == 3:
-                        p = self.app.change(p, data)
-                    elif parts[3:] == ["remove"]:
-                        if data.get("confirm") is not True:
-                            raise ValueError("Confirma la eliminación del proyecto.")
-                        self.json(self.app.remove_project(p.id))
-                        return
-                    elif parts[3:] == ["retry"]:
-                        p = self.app.retry(p)
-                    elif len(parts) == 5 and parts[3] == "art-style":
-                        self.json(self.app.set_art_style(p, int(parts[4]), data["art"], data.get("face", "front")))
-                        return
-                    elif parts[3:] == ["replace-style"]:
-                        if data.get("confirm") is not True:
-                            raise ValueError("Confirma la sustitución de artes existentes.")
-                        self.json(self.app.replace_style_batch(p, data["indexes"], allow_similar=data.get("allow_similar") is True))
-                        return
-                    elif parts[3:] == ["scan-batch"]:
-                        self.json(self.app.scan_batch(p, data["indexes"], fresh=bool(data.get("fresh")), best=bool(data.get("best")), reset=bool(data.get("reset"))))
-                        return
-                    elif len(parts) == 5 and parts[3] == "scan":
-                        p = self.app.scan_card(p, int(parts[4]), fresh=bool(data.get("fresh")), best=bool(data.get("best")))
-                    elif parts[3:] == ["custom-tokens"]:
-                        p = self.app.add_custom_token(p, data)
-                    elif parts[3:] == ["reduce-tokens"]:
-                        if data.get("confirm") is not True:
-                            raise ValueError("Confirma el ajuste de cantidades.")
-                        p = self.app.reduce_token_reserves(p)
-                    elif parts[3:] == ["token-list"]:
-                        if data.get("confirm") is not True:
-                            raise ValueError("Confirma el cambio de la lista de fichas.")
-                        p = self.app.replace_token_list(p, data["text"])
-                    elif parts[3:] == ["tokens"]:
-                        p = self.app.add_token(p, data["name"], data.get("back", ""), data["quantity"])
-                    elif len(parts) == 5 and parts[3] == "cards":
-                        p = self.app.change_card(p, int(parts[4]), data)
+                # Serialize heavy mutations globally to bound RAM/API usage; other
+                # users can still browse their own projects and download PDFs.
+                with state_lock, (self.app.request_lock if multi else nullcontext()):
+                    if parts == ["api", "art-style"]:
+                        self.json(self.app.set_style_preference(data))
+                    elif parts == ["api", "import"]:
+                        results, errors = [], []
+                        urls = data.get("urls", [])
+                        for url in dict.fromkeys(urls):
+                            try:
+                                report = {}
+                                project = self.app.add(url=url, tokens=data.get("tokens", True), report=report)
+                                results.append(dict(self.app.summary(project), **report))
+                            except Exception as exc:
+                                errors.append(f"{url}: {exc}")
+                        if data.get("text", "").strip():
+                            try:
+                                report = {}
+                                project = self.app.add(text=data["text"], name=data.get("name", "mazo"),
+                                                  tokens=data.get("tokens", True), report=report)
+                                results.append(dict(self.app.summary(project), **report))
+                            except Exception as exc:
+                                errors.append(str(exc))
+                        self.json({"projects": results, "errors": errors})
+                    elif parts == ["api", "custom-project"]:
+                        self.json(self.app.detail(self.app.create_token_project(data.get("name", ""))), 201)
+                    elif parts == ["api", "order"]:
+                        path = self.app.order(data["ids"])
+                        self.json({"url": "/api/pdf/" + path.parent.name})
+                    elif len(parts) >= 3 and parts[:2] == ["api", "projects"]:
+                        p = self.app.get(parts[2])
+                        if len(parts) == 3:
+                            p = self.app.change(p, data)
+                        elif parts[3:] == ["remove"]:
+                            if data.get("confirm") is not True:
+                                raise ValueError("Confirma la eliminación del proyecto.")
+                            self.json(self.app.remove_project(p.id))
+                            return
+                        elif parts[3:] == ["retry"]:
+                            p = self.app.retry(p)
+                        elif len(parts) == 5 and parts[3] == "art-style":
+                            self.json(self.app.set_art_style(p, int(parts[4]), data["art"], data.get("face", "front")))
+                            return
+                        elif parts[3:] == ["replace-style"]:
+                            if data.get("confirm") is not True:
+                                raise ValueError("Confirma la sustitución de artes existentes.")
+                            self.json(self.app.replace_style_batch(p, data["indexes"], allow_similar=data.get("allow_similar") is True))
+                            return
+                        elif parts[3:] == ["scan-batch"]:
+                            self.json(self.app.scan_batch(p, data["indexes"], fresh=bool(data.get("fresh")), best=bool(data.get("best")), reset=bool(data.get("reset"))))
+                            return
+                        elif len(parts) == 5 and parts[3] == "scan":
+                            p = self.app.scan_card(p, int(parts[4]), fresh=bool(data.get("fresh")), best=bool(data.get("best")))
+                        elif parts[3:] == ["custom-tokens"]:
+                            p = self.app.add_custom_token(p, data)
+                        elif parts[3:] == ["reduce-tokens"]:
+                            if data.get("confirm") is not True:
+                                raise ValueError("Confirma el ajuste de cantidades.")
+                            p = self.app.reduce_token_reserves(p)
+                        elif parts[3:] == ["token-list"]:
+                            if data.get("confirm") is not True:
+                                raise ValueError("Confirma el cambio de la lista de fichas.")
+                            p = self.app.replace_token_list(p, data["text"])
+                        elif parts[3:] == ["tokens"]:
+                            p = self.app.add_token(p, data["name"], data.get("back", ""), data["quantity"])
+                        elif len(parts) == 5 and parts[3] == "cards":
+                            p = self.app.change_card(p, int(parts[4]), data)
+                        else:
+                            self.json({"error": "Ruta no encontrada."}, 404)
+                            return
+                        self.json(self.app.detail(p))
                     else:
                         self.json({"error": "Ruta no encontrada."}, 404)
-                        return
-                    self.json(self.app.detail(p))
-                else:
-                    self.json({"error": "Ruta no encontrada."}, 404)
             except (ValueError, OSError, KeyError, TypeError) as exc:
                 self.json({"error": str(exc)}, 400)
             except Exception:
