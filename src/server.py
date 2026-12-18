@@ -227,9 +227,9 @@ def handler_for(app, secure_cookie=True):
                             self.json(self.app.replace_style_batch(p, data["indexes"], allow_similar=data.get("allow_similar") is True))
                             return
                         elif parts[3:] == ["review-languages"]:
-                        self.json(self.app.review_languages(p, data["indexes"]))
-                        return
-                    elif parts[3:] == ["scan-batch"]:
+                            self.json(self.app.review_languages(p, data["indexes"]))
+                            return
+                        elif parts[3:] == ["scan-batch"]:
                             self.json(self.app.scan_batch(p, data["indexes"], fresh=bool(data.get("fresh")), best=bool(data.get("best")), reset=bool(data.get("reset"))))
                             return
                         elif len(parts) == 5 and parts[3] == "scan":
