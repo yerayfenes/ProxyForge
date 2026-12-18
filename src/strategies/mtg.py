@@ -306,6 +306,31 @@ class MTGStrategy(TCGStrategy):
                         art=f"scryfall:{data['set']}:{data['collector_number']}",
                         requires_back=data.get("layout") == "double_faced_token")
 
+    def review_art_languages(self, refs):
+        """Inspect exact selected artwork metadata, not image pixels."""
+        ids = list(dict.fromkeys(i for _, art in refs if (i := _mpc_identifier(art))))
+        documents = {c.get("identifier"): c for c in self._mpc_cards(ids)}
+        result = {}
+        for name, art in refs:
+            identifier = _mpc_identifier(art)
+            if identifier:
+                data = documents.get(identifier)
+                result[(name, art)] = _mpc_language(data) if data else "unknown"
+                continue
+            edition, number, _, _ = _parse_mtg_art(_scryfall_art(art))
+            if not edition or not number:
+                result[(name, art)] = "unknown"
+                continue
+            clean = _parse_card_reference(name)[0]
+            data = self._lookup_scryfall_collector(edition, number, clean)
+            if not data:
+                result[(name, art)] = "unknown"
+            elif data.get("textless"):
+                result[(name, art)] = "textless"
+            else:
+                result[(name, art)] = language_status(data.get("lang"))
+        return result
+
     def preferred_new_card(self, card, preference):
         """Choose a new single-face image without honoring imported art edition.
 
