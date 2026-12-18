@@ -1,6 +1,7 @@
 "use strict";
 const $ = id => document.getElementById(id);
 let projects = [], selected = new Set(), current = null, showTokens = false;
+let multiuser=false;
 let artIndex = null, artFace = "front", artOffset = 0, busy = false, missingOnly = false, stopScan = false, bestOption = null;
 
 function el(tag, text, cls) {
@@ -14,6 +15,7 @@ async function api(path, body) {
     method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)
   });
   const result = await response.json();
+  if(response.status===401){window.location.replace("/");throw new Error("Sesión caducada.");}
   if (!response.ok) throw new Error(result.error || "Error de conexión");
   return result;
 }
@@ -51,9 +53,10 @@ function counts() {
   const n=chosen.reduce((a,p)=>a+p.cards+p.tokens,0);
   $("count").textContent=chosen.length+" proyectos · "+n+" cartas y fichas · "+Math.ceil(n/9)+" hojas A4";
 }
+function styleLabel(style){return (style.source?style.source+" · ":"")+(style.frame==="full-art"?"Full art":style.frame==="standard"?"Marco clásico":"Cualquier marco");}
 async function refresh() {
   const style=await api("/api/art-style");
-  $("preferred-style").textContent="Estilo preferido: "+(style.source?style.source+" · ":"")+(style.frame==="full-art"?"Full art":"Marco clásico");
+  $("preferred-style").textContent="Estilo preferido: "+styleLabel(style);
   projects = await api("/api/projects");
   selected = new Set([...selected].filter(id=>projects.some(p=>p.id===id)));
   drawProjects();
@@ -155,7 +158,23 @@ async function openArts(i,face="front",search=true){
   $("art-status").textContent=c.requires_back?"Conserva las dos caras oficiales de la misma edición. Si falta una, puedes subirla manualmente.": "Puedes buscar versiones o subir una imagen propia.";
   if(custom||localToken)$("art-status").textContent="Sube una imagen propia. No se consultarán servicios externos.";
   $("art-dialog").showModal();
+  await showSharedArts();
   if(search&&!locked)await arts(false);
+}
+async function showSharedArts(){
+  $("shared-art-section").hidden=true;$("shared-arts").replaceChildren();
+  if(!multiuser||current.kind==="custom_tokens")return;
+  const records=await api("/api/projects/"+current.id+"/shared-arts/"+artIndex+"?face="+artFace);
+  if(!records.length)return;
+  $("shared-art-section").hidden=false;
+  for(const a of records){
+    const box=el("div",undefined,"card"),img=el("img");
+    img.loading="lazy";img.alt=a.label;img.src=a.image_url;
+    const label=el("small",(a.source?a.source+" · ":"")+a.label+" · "+a.dpi+" DPI"+(a.pair?" · dos caras oficiales":""));
+    const button=el("button","Usar arte compartido");
+    button.onclick=()=>run(async()=>{await changeCard(artIndex,{shared_art:a.id,face:artFace});$("art-dialog").close();},"Seleccionando arte guardado…");
+    box.append(img,label,button);$("shared-arts").append(box);
+  }
 }
 async function arts(append,fresh=false){
   if(!append){artOffset=0;bestOption=null;$("arts").replaceChildren();}
@@ -284,7 +303,7 @@ async function openStyleReplacement(all){
   if(!styleScope.length)throw new Error("No hay mazos para actualizar.");
   const style=await api("/api/art-style");
   $("replace-style-scope").textContent=all?"Toda la colección · "+styleScope.length+" mazos":current.name;
-  $("replace-style-description").textContent="Estilo: "+(style.source?style.source+" · ":"")+(style.frame==="full-art"?"Full art":"Marco clásico");
+  $("replace-style-description").textContent="Estilo: "+styleLabel(style);
   $("allow-similar").checked=false;
   $("replace-style-dialog").showModal();
 }
@@ -301,7 +320,7 @@ $("confirm-style").onclick=()=>run(async()=>{
     const entries=p.entries.filter(c=>{
       if(c.token||c.excluded||c.requires_back||c.back_name||!c.front||(c.art||"").startsWith("file:"))return false;
       const key=c.bank_key;
-      if(seen.has(key))return false;
+      if(!multiuser&&seen.has(key))return false;
       seen.add(key);return true;
     });
     groups.push([id,p.name,entries]);
@@ -374,4 +393,18 @@ $("more").onclick=()=>run(()=>arts(true),"Buscando más artes…");
 $("art-refresh").onclick=()=>run(()=>arts(false,true),"Buscando desde cero…");
 $("art-best").onclick=()=>run(async()=>{$("query").value="";await arts(false);},"Mostrando estilo preferido…");
 $("save-art-upload").onclick=()=>run(async()=>{const f=$("art-upload").files[0];if(!f)throw new Error("Selecciona una imagen.");if(f){await changeCard(artIndex,{image:await encodeFile(f),face:artFace,confirm_official:$("official-confirm").checked});$("art-dialog").close();}},"Guardando imagen…");
-run(async()=>{await refresh();if(projects.length){selected.add(projects[0].id);await openProject(projects[0].id);}},"Cargando proyectos…");
+$("edit-preference").onclick=()=>run(async()=>{
+  const style=await api("/api/art-style");$("style-frame").value=style.frame;$("style-source").value=style.source;
+  $("style-preference-dialog").showModal();
+},"Cargando estilo…");
+$("cancel-preference").onclick=()=>$("style-preference-dialog").close();
+$("style-preference-form").onsubmit=e=>{e.preventDefault();run(async()=>{
+  await api("/api/art-style",{source:$("style-source").value,frame:$("style-frame").value});
+  await refresh();$("style-preference-dialog").close();
+},"Guardando estilo…");};
+$("logout").onclick=()=>run(async()=>{await api("/api/logout",{});window.location.replace("/");},"Cerrando sesión…");
+run(async()=>{
+  const me=await api("/api/me");multiuser=me.multiuser;
+  $("account-name").hidden=!multiuser;$("account-name").textContent="Usuario: "+me.username;$("logout").hidden=!multiuser;
+  await refresh();if(projects.length){selected.add(projects[0].id);await openProject(projects[0].id);}
+},"Cargando proyectos…");
