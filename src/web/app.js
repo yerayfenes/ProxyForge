@@ -53,7 +53,7 @@ function counts() {
   const n=chosen.reduce((a,p)=>a+p.cards+p.tokens,0);
   $("count").textContent=chosen.length+" proyectos · "+n+" cartas y fichas · "+Math.ceil(n/9)+" hojas A4";
 }
-function styleLabel(style){return (style.source?style.source+" · ":"")+(style.frame==="full-art"?"Full art":style.frame==="standard"?"Marco clásico":"Cualquier marco");}
+function styleLabel(style){return (style.source?style.source+" · ":"")+(style.frame==="full-art"?"Full art":style.frame==="standard"?"Marco clásico":"Cualquier marco")+(style.keywords?" · "+style.keywords:"");}
 async function refresh() {
   const style=await api("/api/art-style");
   $("preferred-style").textContent="Estilo preferido: "+styleLabel(style);
@@ -394,12 +394,12 @@ $("art-refresh").onclick=()=>run(()=>arts(false,true),"Buscando desde cero…");
 $("art-best").onclick=()=>run(async()=>{$("query").value="";await arts(false);},"Mostrando estilo preferido…");
 $("save-art-upload").onclick=()=>run(async()=>{const f=$("art-upload").files[0];if(!f)throw new Error("Selecciona una imagen.");if(f){await changeCard(artIndex,{image:await encodeFile(f),face:artFace,confirm_official:$("official-confirm").checked});$("art-dialog").close();}},"Guardando imagen…");
 $("edit-preference").onclick=()=>run(async()=>{
-  const style=await api("/api/art-style");$("style-frame").value=style.frame;$("style-source").value=style.source;
+  const style=await api("/api/art-style");$("style-frame").value=style.frame;$("style-source").value=style.source;$("style-keywords").value=style.keywords||"";
   $("style-preference-dialog").showModal();
 },"Cargando estilo…");
 $("cancel-preference").onclick=()=>$("style-preference-dialog").close();
 $("style-preference-form").onsubmit=e=>{e.preventDefault();run(async()=>{
-  await api("/api/art-style",{source:$("style-source").value,frame:$("style-frame").value});
+  await api("/api/art-style",{source:$("style-source").value,frame:$("style-frame").value,keywords:$("style-keywords").value});
   await refresh();$("style-preference-dialog").close();
 },"Guardando estilo…");};
 $("logout").onclick=()=>run(async()=>{await api("/api/logout",{});window.location.replace("/");},"Cerrando sesión…");
