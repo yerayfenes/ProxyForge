@@ -172,7 +172,7 @@ class Soriano:
         if not name or not art or art.startswith("file:"):
             return "unknown"
         key = self.language_key(name, art)
-        if key in self.languages:
+        if self.languages.get(key, "unknown") != "unknown":
             return self.languages[key]
         for data in self.catalog.get(name, []):
             option = ArtOption.model_validate(data)
@@ -190,11 +190,15 @@ class Soriano:
         if not record:
             return "unknown"
         status = self.art_language(record.get("search_name") or record.get("name"), record.get("art"))
+        if status in ("foreign", "textless") or record.get("language_status") in ("foreign", "textless"):
+            return status if status in ("foreign", "textless") else record["language_status"]
         if status != "unknown":
             return status
+        if record.get("language_status") in ("foreign", "textless", "english"):
+            return record["language_status"]
         if record.get("option"):
             return option_language(ArtOption.model_validate(record["option"]))
-        return record.get("language_status", "unknown")
+        return "unknown"
 
     def review_languages(self, p, indexes):
         """Review provider metadata for selected images, without changing pixels."""
