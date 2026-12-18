@@ -88,6 +88,7 @@ class ArtOption(BaseModel):
     label: str = Field(description="Human-readable description (set, number, variant...).")
     image_url: str = Field(description="Preview image URL of this art.")
     source: str = Field(default="", description="Artwork contributor or provider.")
+    language: str = Field(default="", description="Provider language code; empty means unverified.")
     keywords: str = Field(
         default="",
         description="Extra text the art picker filter matches (tags, artist...), not displayed.",
