@@ -533,6 +533,12 @@ class Exporter:
         (``local`` strategy), whatever the card's game.
         """
         own_file = is_file_art(art)
+        if self.soriano and not own_file:
+            strategy = self._strategy_for(tcg)
+            verify_language = getattr(strategy, "allow_english_art", None)
+            if verify_language and not verify_language(name, art):
+                logger.warning("Rejected cached or requested non-English artwork for '%s'", name)
+                return None
         key = self.cache_key(tcg, name, art)
         if key in unique:
             return unique[key]
