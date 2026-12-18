@@ -3,7 +3,7 @@ import re
 
 DEFAULT_STYLE = {"source": "", "frame": "any"}
 FULL_ART = re.compile(r"\b(?:full[ -]?art|borderless|extended[ -]?art|showcase|textless[ -]?frame)\b", re.I)
-FOREIGN = re.compile(r"\b(?:japanese|chinese|korean|french|german|italian|spanish|portuguese|russian|arabic|hebrew|thai|vietnamese|indonesian|polish|turkish|dutch|czech|ukrainian|greek|latin|phyrexian|non[ -]?english)\b", re.I)
+FOREIGN = re.compile(r"\b(?:japanese|chinese|korean|french|german|italian|spanish|portuguese|russian|arabic|hebrew|thai|vietnamese|indonesian|polish|turkish|dutch|czech|ukrainian|greek|non[ -]?english)\b", re.I)
 # Japanese-inspired artwork or frame is not itself a language.
 STYLE_LANGUAGE = re.compile(r"\b(?:japanese|chinese|korean|phyrexian)\s+(?:mystical archive|art(?:work)?|frame|style|inspired|theme)\b", re.I)
 TEXTLESS = re.compile(r"\btext[ -]?less\b", re.I)
@@ -22,7 +22,7 @@ def language_status(language="", text=""):
     cleaned = STYLE_LANGUAGE.sub("", text)
     if TEXTLESS.search(cleaned):
         return "textless"
-    if FOREIGN.search(cleaned) or CODE_MARKER.search(cleaned) or NON_LATIN.search(cleaned):
+    if FOREIGN.search(cleaned) or CODE_MARKER.search(cleaned) or re.search(r"\b(?:phyrexian|latin)\s+(?:language|text)\b|[\[({]\s*(?:phyrexian|latin)\s*[\])}]", cleaned, re.I) or NON_LATIN.search(cleaned):
         return "foreign"
     if english or re.search(r"\benglish\b|\{en\}|\[en\]|\(en\)", cleaned, re.I):
         return "english"
