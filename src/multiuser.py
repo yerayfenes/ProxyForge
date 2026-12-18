@@ -7,7 +7,7 @@ from pathlib import Path
 from threading import RLock
 
 from .accounts import Accounts, username_key
-from .art_style import style_rank
+from .art_style import style_rank, option_language
 from .image_bank import name_key, card_name
 from .models import ArtOption, DeckCard, ResolvedCard
 from .projects import Project, ProjectStore
@@ -37,9 +37,10 @@ class MultiUserSoriano(Soriano):
 
     def bank_record(self, name, token=False, pair=False, paired=False):
         key, record = super().bank_record(name, token, pair, paired)
-        if self.shared.valid(record):
+        if self.shared.valid(record) and self.record_language(record) not in ("foreign", "textless"):
             return key, record
-        variants = self.shared.variants(name, token, pair, paired)
+        variants = [r for r in self.shared.variants(name, token, pair, paired)
+                    if self.record_language(r) not in ("foreign", "textless")]
         if not variants:
             return key, None
         # Existing personal selection first, then preferred available version.
@@ -175,7 +176,7 @@ class MultiUserSoriano(Soriano):
             return []
         records = self.shared.variants(name, i >= p.token_start, card.requires_back,
                                        face == "back" or bool(card.back_name))
-        return self.shared.ranked(records, self.art_style)
+        return self.shared.ranked([r for r in records if self.record_language(r) not in ("foreign", "textless")], self.art_style)
 
     def public_options(self, p, i, face="front"):
         result = []
@@ -183,6 +184,7 @@ class MultiUserSoriano(Soriano):
             option = self.shared.option(record)
             result.append({"id": record["id"], "label": option.label, "source": option.source,
                            "dpi": record["dpi"], "pair": bool(record.get("back_path")),
+                           "language_status": self.record_language(record),
                            "image_url": "/api/shared-art/" + record["id"]})
         return result
 
@@ -195,6 +197,41 @@ class MultiUserSoriano(Soriano):
         self.save_selections()
         self.store.save(p)
         return p
+
+    def art_language(self, name, art):
+        status = super().art_language(name, art)
+        if status != "unknown" or not name or not art:
+            return status
+        # Shared metadata from another user is useful even if this account
+        # has not opened the remote gallery yet.
+        for record in self.shared.variants(name, False) + self.shared.variants(name, True):
+            if (record.get("art") or "").removeprefix("scryfall:") == art.removeprefix("scryfall:"):
+                status = record.get("language_status") or option_language(self.shared.option(record))
+                if status != "unknown":
+                    return status
+        return "unknown"
+
+    def review_languages(self, p, indexes):
+        report = super().review_languages(p, indexes)
+        # Propagate metadata findings, not project changes, to the collective bank.
+        changed = False
+        with self.shared.lock:
+            for i in indexes:
+                item = self.index(p, i)
+                for face in ("front", "back") if item.card.back_name and not item.card.requires_back else ("front",):
+                    name = item.card.name if face == "front" else item.card.back_name
+                    art = item.card.art if face == "front" else item.card.back_art
+                    path = item.front_path if face == "front" else item.back_path
+                    status = super().art_language(self.lookup_name(item.card, face), art)
+                    if status == "unknown" or not path:
+                        continue
+                    for record in self.shared.variants(name, i >= p.token_start):
+                        if record.get("art") == art and Path(record["path"]) == path and record.get("language_status") != status:
+                            record["language_status"] = status
+                            changed = True
+            if changed:
+                self.shared.save()
+        return report
 
     def change_card(self, p, i, data):
         if "shared_art" in data:
