@@ -28,8 +28,12 @@ class MultiUserSoriano(Soriano):
         pass
 
     def cleanup_bank(self, previous=()):
-        # No shared or private artwork is garbage-collected implicitly.
-        pass
+        # Reclaim transient downloads only after published assets and project
+        # references are saved. Never delete shared assets or original uploads.
+        live = self.managed_paths()
+        for path in self.downloads.glob("*.png"):
+            if path.resolve() not in live:
+                path.unlink(missing_ok=True)
 
     def bank_record(self, name, token=False, pair=False, paired=False):
         key, record = super().bank_record(name, token, pair, paired)
@@ -142,6 +146,7 @@ class MultiUserSoriano(Soriano):
             self._apply_record(p, i, face, record)
         self.save_selections()
         self.store.save(p)
+        self.cleanup_bank()
 
     def _apply_record(self, p, i, face, record):
         item = self.index(p, i)
@@ -198,7 +203,7 @@ class MultiUserSoriano(Soriano):
             face = data.get("face", "front")
             marker = data["art"]
             for record in self.shared_options(p, i, face):
-                if isinstance(marker, str) and marker and not marker.startswith("file:") and record.get("art") == marker:
+                if isinstance(marker, str) and marker and not marker.startswith("file:") and (record.get("art") or "").removeprefix("scryfall:") == marker.removeprefix("scryfall:"):
                     return self.select_shared(p, i, face, record["id"])
         return super().change_card(p, i, data)
 
@@ -223,6 +228,7 @@ class MultiUserSoriano(Soriano):
                 if key in previous:
                     self._apply_record(p, i, "back", previous[key])
         self.store.save(p)
+        self.cleanup_bank()
         return p
 
     def replace_style_batch(self, p, indexes, allow_similar=False):
@@ -291,6 +297,7 @@ class MultiUserSoriano(Soriano):
                 report["failed"] += 1
         self.save_selections()
         self.store.save(p)
+        self.cleanup_bank()
         return report
 
 
