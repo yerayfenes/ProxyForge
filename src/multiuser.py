@@ -1,0 +1,361 @@
+"""Per-user project libraries backed by a shared immutable image collection."""
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+from threading import RLock
+
+from .accounts import Accounts, username_key
+from .art_style import style_rank
+from .image_bank import name_key, card_name
+from .models import ArtOption, DeckCard, ResolvedCard
+from .projects import Project, ProjectStore
+from .shared_bank import SharedBank
+from .soriano import Soriano
+from .tokens import custom_token_name
+
+
+class MultiUserSoriano(Soriano):
+    def __init__(self, root, bank, strategy=None):
+        self.shared = bank
+        super().__init__(root, strategy)
+
+    def migrate_name_bank(self):
+        # The old single-user migration overwrites named artwork and is
+        # deliberately not run on immutable shared assets.
+        pass
+
+    def cleanup_bank(self, previous=()):
+        # No shared or private artwork is garbage-collected implicitly.
+        pass
+
+    def bank_record(self, name, token=False, pair=False, paired=False):
+        key, record = super().bank_record(name, token, pair, paired)
+        if self.shared.valid(record):
+            return key, record
+        variants = self.shared.variants(name, token, pair, paired)
+        if not variants:
+            return key, None
+        # Existing personal selection first, then preferred available version.
+        best = self.shared.ranked(variants, self.art_style)[0]
+        return best["key"], best
+
+    def apply_item(self, item, token=False):
+        # Existing artwork belongs to this project, not to the current
+        # personal preference or another user's selection.
+        updated = super().apply_item(item, token)
+        original = item.card
+        if original.requires_back:
+            if self.valid(item.front_path) and self.valid(item.back_path):
+                return item
+            if (self.valid(item.front_path) or self.valid(item.back_path)) and (
+                    updated.card.art != original.art or updated.card.name != original.name):
+                return item
+            return updated
+        if self.valid(item.front_path):
+            if updated.card.requires_back:
+                return item
+            updated = updated.model_copy(update={"front_path": item.front_path,
+                "card": updated.card.model_copy(update={"art": original.art, "search_name": original.search_name})})
+        if original.back_name and self.valid(item.back_path):
+            updated = updated.model_copy(update={"back_path": item.back_path,
+                "card": updated.card.model_copy(update={"back_art": original.back_art,
+                                                       "back_search_name": original.back_search_name})})
+        return updated
+
+    def _metadata(self, name, art):
+        normalized = (art or "").removeprefix("scryfall:")
+        for data in self.catalog.get(name, []):
+            option = ArtOption.model_validate(data)
+            if option.value.removeprefix("scryfall:") == normalized:
+                return option
+        # Preferred imports populate the strategy's metadata cache even
+        # before the user opens a gallery. No new HTTP requests are needed.
+        if (art or "").startswith("mpc:"):
+            from .strategies.mtg import _mpc_art_option
+            cached = getattr(self.strategy, "_mpc_card_cache", {})
+            data = cached.get(art[4:])
+            if isinstance(data, dict):
+                return _mpc_art_option(data)
+        return None
+
+    def publish(self, item, token=False, face="front", manual=False, replace=False):
+        card = item.card
+        if card.requires_back:
+            if not self.valid(item.front_path) or not self.valid(item.back_path):
+                return None
+            name, art, front, back, alias = card.name, card.art, item.front_path, item.back_path, card.search_name
+        elif face == "back":
+            name, art, front, back, alias = card.back_name, card.back_art, item.back_path, None, card.back_search_name
+        else:
+            name, art, front, back, alias = card.name, card.art, item.front_path, None, card.search_name
+        if not name or not self.valid(front):
+            return None
+        record = self.shared.add(name, token, art, front, back, alias,
+                                 self._metadata(alias or name, art), manual)
+        key = record["key"]
+        if replace or not self.shared.valid(self.selections.get(key)):
+            self.selections[key] = record
+        return record
+
+    @staticmethod
+    def _use(item, record, face):
+        card = item.card
+        if record.get("back_path"):
+            return item.model_copy(update={"front_path": Path(record["path"]), "back_path": Path(record["back_path"]),
+                "card": card.model_copy(update={"art": record.get("art"), "search_name": record.get("search_name"),
+                    "requires_back": True, "front_only": False, "back_name": None, "back_art": None,
+                    "back_search_name": None})})
+        if face == "back":
+            return item.model_copy(update={"back_path": Path(record["path"]),
+                "card": card.model_copy(update={"back_art": record.get("art"),
+                                                "back_search_name": record.get("search_name")})})
+        return item.model_copy(update={"front_path": Path(record["path"]),
+            "card": card.model_copy(update={"art": record.get("art"), "search_name": record.get("search_name")})})
+
+    def _share_item(self, item, token):
+        for face in ("front", "back") if item.card.back_name and not item.card.requires_back else ("front",):
+            record = self.publish(item, token, face)
+            if record:
+                item = self._use(item, record, face)
+        return item
+
+    def resolve_with_bank(self, pid, item, token=False, resolver=None):
+        result = super().resolve_with_bank(pid, item, token, resolver)
+        return self._share_item(result, token)
+
+    def sync_selection(self, p, item, face, manual=True):
+        if p.kind == "custom_tokens":
+            self.store.save(p)
+            return
+        i = next(i for i, current in enumerate(p.resolved) if current is item or current == item)
+        record = self.publish(item, i >= p.token_start, face, manual, replace=True)
+        if record:
+            self._apply_record(p, i, face, record)
+        self.save_selections()
+        self.store.save(p)
+
+    def _apply_record(self, p, i, face, record):
+        item = self.index(p, i)
+        p.resolved[i] = self._use(item, record, face)
+        # Paired token fronts/backs in this deck represent the same named
+        # token identity. Keep both appearances consistent, not other decks.
+        if i >= p.token_start and not record.get("back_path"):
+            for j in range(p.token_start, len(p.resolved)):
+                current = p.resolved[j]
+                if current.card.requires_back:
+                    continue
+                if name_key(current.card.name, True) == record["key"]:
+                    current = self._use(current, record, "front")
+                if current.card.back_name and name_key(current.card.back_name, True) == record["key"]:
+                    current = self._use(current, record, "back")
+                p.resolved[j] = current
+
+    def shared_options(self, p, i, face="front"):
+        if face not in ("front", "back"):
+            raise ValueError("Cara no válida.")
+        card = self.index(p, i).card
+        if p.kind == "custom_tokens" or (card.requires_back and face == "back"):
+            return []
+        name = card.name if face == "front" else card.back_name
+        if not name:
+            return []
+        records = self.shared.variants(name, i >= p.token_start, card.requires_back,
+                                       face == "back" or bool(card.back_name))
+        return self.shared.ranked(records, self.art_style)
+
+    def public_options(self, p, i, face="front"):
+        result = []
+        for record in self.shared_options(p, i, face):
+            option = self.shared.option(record)
+            result.append({"id": record["id"], "label": option.label, "source": option.source,
+                           "dpi": record["dpi"], "pair": bool(record.get("back_path")),
+                           "image_url": "/api/shared-art/" + record["id"]})
+        return result
+
+    def select_shared(self, p, i, face, identifier):
+        record = next((r for r in self.shared_options(p, i, face) if r["id"] == identifier), None)
+        if record is None:
+            raise ValueError("El arte no corresponde a esta carta o cara.")
+        self._apply_record(p, i, face, record)
+        self.selections[record["key"]] = record
+        self.save_selections()
+        self.store.save(p)
+        return p
+
+    def change_card(self, p, i, data):
+        if "shared_art" in data:
+            return self.select_shared(p, i, data.get("face", "front"), data["shared_art"])
+        if "art" in data:
+            face = data.get("face", "front")
+            marker = data["art"]
+            for record in self.shared_options(p, i, face):
+                if marker and not marker.startswith("file:") and record.get("art") == marker:
+                    return self.select_shared(p, i, face, record["id"])
+        return super().change_card(p, i, data)
+
+    def replace_style_batch(self, p, indexes, allow_similar=False):
+        report = {"replaced": 0, "unchanged": 0, "no_match": 0, "failed": 0, "skipped": 0, "errors": []}
+        indexes = list(dict.fromkeys(indexes))
+        if len(indexes) > 100:
+            raise ValueError("Máximo 100 referencias por lote.")
+        eligible = []
+        for i in indexes:
+            item = self.index(p, i)
+            card = item.card
+            if (p.kind != "deck" or i >= p.token_start or card.requires_back or card.back_name
+                    or not self.valid(item.front_path) or (card.art or "").startswith("file:")):
+                report["skipped"] += 1
+            else:
+                eligible.append(i)
+        def matches(option):
+            rank = style_rank(option, self.art_style)
+            return rank[:3] == (True, True, True) and (
+                not self.art_style.get("source") or rank[3] or allow_similar)
+        # Prefer matching cached art, even offline. Only fetch galleries for
+        # cards without a compatible shared version.
+        unresolved = []
+        for i in eligible:
+            options = [r for r in self.shared_options(p, i) if r.get("option")
+                       and matches(self.shared.option(r))]
+            if options:
+                record = options[0]
+                if Path(record["path"]) == p.resolved[i].front_path:
+                    report["unchanged"] += 1
+                else:
+                    self.select_shared(p, i, "front", record["id"])
+                    report["replaced"] += 1
+            else:
+                unresolved.append(i)
+        if unresolved:
+            scan = self.scan_batch(p, unresolved, best=False)
+            report["errors"].extend(scan["errors"])
+        for i in unresolved:
+            card = p.resolved[i].card
+            options = [ArtOption.model_validate(v) for v in self.catalog.get(self.lookup_name(card), [])]
+            options = sorted((o for o in options if matches(o)), key=lambda o: style_rank(o, self.art_style), reverse=True)
+            if not options:
+                report["no_match"] += 1
+                continue
+            for option in options:
+                marker = option.value if option.value.startswith(("mpc:", "scryfall:")) else "scryfall:" + option.value
+                if marker == card.art or option.value == card.art:
+                    report["unchanged"] += 1
+                    break
+                available = getattr(self.strategy, "has_exact_art", None)
+                try:
+                    if available and not available(marker):
+                        continue
+                    candidate = self.resolve_entry(p.id, card.model_copy(update={"art": marker}))
+                    if candidate.card.requires_back or candidate.card.art != marker or not self.valid(candidate.front_path):
+                        continue
+                    record = self.publish(candidate, False, manual=True, replace=True)
+                    if record:
+                        self._apply_record(p, i, "front", record)
+                        report["replaced"] += 1
+                        break
+                except (OSError, ValueError) as exc:
+                    report["errors"].append(f"{card.name}: {exc}")
+            else:
+                report["failed"] += 1
+        self.save_selections()
+        self.store.save(p)
+        return report
+
+
+class UserLibrary:
+    def __init__(self, root, strategy_factory=None):
+        self.root = Path(root).resolve()
+        self.accounts = Accounts(self.root / "output" / "accounts.sqlite3")
+        self.bank = SharedBank(self.root / "output" / "shared-art")
+        self.users = {}
+        self.lock = RLock()
+        self.strategy_factory = strategy_factory
+        self.workers = 8
+
+    def get(self, name):
+        name = username_key(name)
+        if not self.accounts.exists(name):
+            raise ValueError("Usuario no encontrado.")
+        with self.lock:
+            if name not in self.users:
+                strategy = self.strategy_factory() if self.strategy_factory else None
+                self.users[name] = MultiUserSoriano(self.root / "output" / "users" / name, self.bank, strategy)
+            return self.users[name]
+
+    def migrate_legacy(self, name):
+        """Offline, explicit, non-destructive copy of the previous local library."""
+        user = self.get(name)
+        marker = user.output / "legacy-migrated.json"
+        if marker.exists():
+            raise ValueError("La biblioteca anterior ya se migró a este usuario.")
+        legacy = self.root / "output"
+        store = ProjectStore(legacy / "projects")
+        projects = store.list()
+        if any((user.store.folder / (p.id + ".json")).exists() for p in projects):
+            raise ValueError("Ya existen proyectos con esos identificadores; no se sobrescriben.")
+        old_images = self.root / "input" / "images"
+        if old_images.exists():
+            for source in old_images.iterdir():
+                if source.is_file() and not (user.images / source.name).exists():
+                    shutil.copyfile(source, user.images / source.name)
+        for file in ("art_catalog.json", "art_style.json"):
+            source = legacy / file
+            target = user.output / file
+            if source.is_file() and not target.exists():
+                shutil.copyfile(source, target)
+                if file == "art_catalog.json":
+                    user.catalog = json.loads(target.read_text(encoding="utf-8"))
+        def source_path(path):
+            if path is None:
+                return None
+            path = Path(path)
+            if not path.is_absolute():
+                return self.root / path
+            # Same /app layout in Docker; support copied absolute paths
+            # ending with input/output, but never guess an absent image.
+            if path.is_file():
+                return path
+            for part in ("output", "input"):
+                if part in path.parts:
+                    return self.root.joinpath(*path.parts[path.parts.index(part):])
+            return path
+        bank_file = legacy / "art_bank.json"
+        if bank_file.is_file():
+            for key, record in json.loads(bank_file.read_text(encoding="utf-8")).items():
+                front, back = source_path(record.get("path")), source_path(record.get("back_path"))
+                if not user.valid(front) or (back and not user.valid(back)):
+                    continue
+                option = user._metadata(record.get("search_name") or record["name"], record.get("art"))
+                shared = self.bank.add(record["name"], key.startswith("token:"), record.get("art"),
+                                       front, back, record.get("search_name"), option, record.get("manual", False))
+                user.selections.setdefault(shared["key"], shared)
+        for p in projects:
+            common = source_path(p.common_back)
+            if user.valid(common):
+                dest = user.images / common.name
+                if not dest.exists():
+                    shutil.copyfile(common, dest)
+                p.common_back = dest
+            else:
+                p.common_back = user.default
+            for i, item in enumerate(p.resolved):
+                item = item.model_copy(update={"front_path": source_path(item.front_path),
+                                               "back_path": source_path(item.back_path)})
+                if p.kind == "custom_tokens":
+                    changes = {}
+                    for face in ("front_path", "back_path"):
+                        source = getattr(item, face)
+                        if user.valid(source):
+                            target = user.cache / source.name
+                            if not target.exists():
+                                shutil.copyfile(source, target)
+                            changes[face] = target
+                    item = item.model_copy(update=changes)
+                else:
+                    item = user._share_item(item, i >= p.token_start)
+                p.resolved[i] = item
+            user.store.save(p)
+        user.save_selections()
+        marker.write_text(json.dumps({"projects": len(projects)}), encoding="utf-8")
