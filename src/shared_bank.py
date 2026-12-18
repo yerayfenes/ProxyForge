@@ -35,6 +35,8 @@ class SharedBank:
 
     def asset(self, source, name):
         source = Path(source)
+        if source.parent == self.assets:
+            return source
         with source.open("rb") as file:
             digest = hashlib.file_digest(file, "sha256").hexdigest()
         # Source digest and readable name; never overwrite another version.
@@ -54,6 +56,9 @@ class SharedBank:
                 if (record.get("art") == art and record.get("search_name") == alias
                         and Path(record["path"]) == front
                         and (Path(record["back_path"]) if record.get("back_path") else None) == back):
+                    if option and not record.get("option"):
+                        record["option"] = option.model_dump(mode="json")
+                        self.save()
                     return record
             target = self.asset(front, name)
             reverse = self.asset(back, name + " - back") if back else None
