@@ -19,6 +19,7 @@ from .tokens import custom_token_name
 class MultiUserSoriano(Soriano):
     def __init__(self, root, bank, strategy=None):
         self.shared = bank
+        self.request_lock = RLock()
         super().__init__(root, strategy)
 
     def migrate_name_bank(self):
@@ -78,6 +79,12 @@ class MultiUserSoriano(Soriano):
             data = cached.get(art[4:])
             if isinstance(data, dict):
                 return _mpc_art_option(data)
+        if normalized and ":" in normalized and not normalized.startswith(("mpc:", "file:")):
+            from .strategies.mtg import _art_option
+            edition, collector = normalized.split(":", 1)
+            for data in getattr(self.strategy, "_card_cache", {}).values():
+                if isinstance(data, dict) and data.get("set") == edition and str(data.get("collector_number")) == collector:
+                    return _art_option(data)
         return None
 
     def publish(self, item, token=False, face="front", manual=False, replace=False):
@@ -191,9 +198,32 @@ class MultiUserSoriano(Soriano):
             face = data.get("face", "front")
             marker = data["art"]
             for record in self.shared_options(p, i, face):
-                if marker and not marker.startswith("file:") and record.get("art") == marker:
+                if isinstance(marker, str) and marker and not marker.startswith("file:") and record.get("art") == marker:
                     return self.select_shared(p, i, face, record["id"])
         return super().change_card(p, i, data)
+
+    def replace_token_list(self, p, text):
+        # Preserve the variants this specific deck already selected when
+        # quantities are changed or its front/back pairings are rebuilt.
+        previous = {}
+        for item in p.resolved[p.token_start:]:
+            for face in ("front", "back") if item.card.back_name and not item.card.requires_back else ("front",):
+                record = self.publish(item, True, face)
+                if record:
+                    previous[record["key"]] = record
+        p = super().replace_token_list(p, text)
+        for i in range(p.token_start, len(p.resolved)):
+            item = p.resolved[i]
+            key = name_key(item.card.name, True)
+            if key in previous:
+                self._apply_record(p, i, "front", previous[key])
+            item = p.resolved[i]
+            if item.card.back_name and not item.card.requires_back:
+                key = name_key(item.card.back_name, True)
+                if key in previous:
+                    self._apply_record(p, i, "back", previous[key])
+        self.store.save(p)
+        return p
 
     def replace_style_batch(self, p, indexes, allow_similar=False):
         report = {"replaced": 0, "unchanged": 0, "no_match": 0, "failed": 0, "skipped": 0, "errors": []}
