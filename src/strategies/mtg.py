@@ -319,7 +319,8 @@ class MTGStrategy(TCGStrategy):
         options = [o for c in self._mpc_ranked_cards(clean)
                    if not _is_mpc_stand_in(c) and (o := _mpc_art_option(c)) is not None]
         best = max(options, key=lambda o: style_rank(o, preference), default=None)
-        if best and style_rank(best, preference)[:3] == (True, True, True):
+        if best and style_rank(best, preference)[:3] == (True, True, True) and (
+                not preference.get("source") or style_rank(best, preference)[3]):
             return checked.model_copy(update={"art": best.value})
         # Search English official alternatives, independently of imported set.
         # Only do this extra lookup when MPC has no matching readable frame.
@@ -1752,7 +1753,8 @@ def _art_option(card: dict[str, Any]) -> ArtOption | None:
     keywords = " ".join(str(card.get(key) or "") for key in ("artist", "frame", "released_at", "lang"))
     if card.get("lang") not in (None, "en"):
         keywords += " non-English"
-    return ArtOption(value=value, label=label, image_url=image_url, keywords=keywords)
+    return ArtOption(value=value, label=label, image_url=image_url, keywords=keywords,
+                     source=str(card.get("artist") or ""))
 
 
 def _is_base_print(card: dict[str, Any]) -> bool:
