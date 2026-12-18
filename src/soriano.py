@@ -20,7 +20,7 @@ from .exporter import Exporter, estimate_print_dpi, _source_bleed_mm
 from .padding import analyze_padding
 from .previews import PreviewCache
 from .models import ArtOption, DeckCard, ResolvedCard
-from .art_style import DEFAULT_STYLE, style_from_option, style_rank
+from .art_style import DEFAULT_STYLE, style_from_option, style_rank, validate_style
 from .image_bank import card_name, name_key, filename, write_png
 from .moxfield import import_deck_url
 from .parser import parse_deck_text
@@ -80,7 +80,7 @@ class Soriano:
         self.art_style = dict(DEFAULT_STYLE)
         try:
             saved = json.loads(self.style_path.read_text(encoding="utf-8"))
-            if isinstance(saved, dict) and saved.get("frame") in ("full-art", "standard") and isinstance(saved.get("source"), str):
+            if isinstance(saved, dict) and saved.get("frame") in ("any", "full-art", "standard") and isinstance(saved.get("source"), str):
                 self.art_style = {"source": saved["source"], "frame": saved["frame"]}
         except (OSError, ValueError):
             pass
@@ -123,7 +123,10 @@ class Soriano:
         option = next((o for o in self.lookup_arts(self.lookup_name(card)) if o.value == value), None)
         if option is None:
             raise ValueError("Arte no encontrado; actualiza las versiones.")
-        self.art_style = style_from_option(option)
+        return self.set_style_preference(style_from_option(option))
+
+    def set_style_preference(self, data):
+        self.art_style = validate_style(data)
         tmp = self.style_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.art_style, ensure_ascii=False), encoding="utf-8")
         tmp.replace(self.style_path)
