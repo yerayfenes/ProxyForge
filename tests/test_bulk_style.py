@@ -36,6 +36,7 @@ class Gallery(FakeStrategy):
 def test_replace_preferred_style_shared_bank_and_safe_failure(tmp_path):
     strategy = Gallery()
     app = Soriano(tmp_path, strategy)
+    app.set_style_preference({"source": "Silvan", "frame": "full-art"})
     p = app.add(text="2 Bolt (m21) 1\n1 Island\n1 Plains\n1 Swamp", tokens=False)
     q = app.add(text="3 Bolt (m10) 2", tokens=False)
     original = [item.front_path.read_bytes() for item in p.resolved]
