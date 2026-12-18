@@ -50,11 +50,56 @@ Use exact `Name (set) collector` references to distinguish official variants. A 
 
 The automatic reserve is intentionally small: 1–2 generator copies → 1 token, 3–4 → 3, 5–7 → 4, and 8 or more → 5. Repeated triggers, variable amounts and doublers do not multiply this stock. Equivalent token printings share a reserve; emblems and reference aids default to one. Quantities remain manually editable. In an existing deck's Fichas tab, **Reducir fichas a cantidades recomendadas** reduces matching references only, preserving art, backs and exclusions; unmatched tokens are not changed. Custom token projects are unaffected.
 
+## Multi-user deployment (Portainer / Docker Standalone)
+
+The original `docker-compose.yml` continues to run the local, unauthenticated single-user application on loopback. Use **`docker-compose.portainer.yml`** for the authenticated server. It is designed for one container replica, on a private server/VPN behind an HTTPS reverse proxy. Do not expose the built-in Python HTTP server directly to the Internet.
+
+### Deploy
+
+1. On the Docker host, create persistent directories `/opt/proxyforge/input`, `/opt/proxyforge/output` and `/opt/proxyforge/data`. Use a different absolute location by setting `PROXYFORGE_DATA_DIR`.
+2. In Portainer, go to **Stacks → Add stack → Git repository**. Use repository `https://github.com/yerayfenes/ProxyForge`, reference `refs/heads/archidekt-soriano`, compose path `docker-compose.portainer.yml`. If private, use your own Git credentials. Deploy on Docker Standalone (not Swarm). This stack builds the local image from the cloned repository; if your Portainer installation cannot build it, build the image from the branch on the Docker host first or deploy using Docker Compose from a checkout.
+3. Default binding is `127.0.0.1:8501`. Configure an HTTPS reverse proxy on the host that preserves the public Host header and forwards to this port, or connect a reverse proxy container to the stack network and proxy to service `web:8501`. Set request body limit at least 40 MB and a long read timeout for PDF generation. The app expects the root URL, not a subpath. Cookies are Secure by default. For loopback-only HTTP via an SSH tunnel, explicitly set `PROXYFORGE_SECURE_COOKIE=0`; don't use plaintext credentials on a shared network.
+4. Open the running web container's console in Portainer and create accounts (interactive password prompts, no public registration):
+   ```sh
+   python -m src.accounts add yeray
+   python -m src.accounts add anotheruser
+   ```
+   Running `add` for an existing username resets the password and revokes sessions. To disable an account, run `python -m src.accounts remove anotheruser`. Its files remain; reusing that username restores access to the same library. Usernames are ASCII letters/numbers/underscore/hyphen, passwords at least 12 characters.
+5. Sign in through the web UI. Passwords are salted PBKDF2 hashes; random session tokens expire after 12 hours. Accounts are local to ProxyForge, not Portainer accounts. Project, image, order and style routes require authentication. No default password is installed.
+
+### Storage and art choices
+
+- `output/accounts.sqlite3`: account hashes and sessions.
+- `output/users/<username>/`: private projects, artwork selections, preferences, private common backs/custom-only projects and generated PDFs.
+- `output/shared-art/images/` and `variants.json`: shared immutable artwork variants, named by card plus content digest. Complete official DFC pairs are kept together; token identities include set/collector. A new version never overwrites an older one. Transient duplicate downloads are removed after the shared record and project are saved.
+- Import checks the personal choice and shared bank before contacting remote providers. New users can select a different shared version through **Elegir arte → Artes del banco compartido** without a download.
+- Artwork uploaded to normal deck cards or deck tokens is shared with all authenticated users. Custom-token-only projects and common reverses remain private. Shared variants are not automatically deleted, even if a project or account is removed.
+- Set a personal style in **Configurar estilo preferido** (frame, contributor, optional tags) or select **Preferir este estilo** from an art option. Apply to one project or **Aplicar estilo a toda la colección**. In server mode only the selected projects belonging to that user are changed. Cached matching versions are preferred; failed or unavailable matches preserve existing artwork. Official pairs, tokens and manually uploaded cards are skipped by the bulk style operation.
+- Styles depend on catalog labels/tags/artist metadata, not visual similarity. A saved art choice is not automatically replaced just by opening or importing a project. Heavy mutations are serialized to bound memory and external API pressure; other users can still browse and download their own PDFs.
+
+### Move an existing local library
+
+Stop the old application and back up/copy its complete `input`, `output` and `data` directories into the host data directory, preserving the original folder structure. Do not copy only project JSON: original images and bank records are required. The old Docker paths under `/app/input` and `/app/output` remain valid.
+
+Create the destination account as above. Stop the Portainer web container before migration (the shared JSON bank must not be open in another process). Run a one-off container on the Docker host:
+
+```sh
+docker run --rm -it \
+  -v /opt/proxyforge/input:/app/input \
+  -v /opt/proxyforge/output:/app/output \
+  -v /opt/proxyforge/data:/app/data \
+  proxyforge-server:local python -m src.accounts migrate yeray
+```
+
+Replace the host path or username if needed. This copies existing projects to that account, registers available artwork in the shared bank, preserves private custom-token projects and copies saved style preferences. Original local files are not deleted or overwritten. It does not recreate artwork already deleted by an older version of the app. A successful migration is marked to prevent accidental duplication; existing project IDs are never overwritten. Restart the web container afterward and verify the collections before archiving the old data.
+
+Back up the entire persistent data directory with the server stopped. Do not run multiple server replicas against the same JSON bank. No external security audit or live Portainer deployment is implied by the offline automated tests.
+
 ## Preferred art style
 
-New ordinary cards default to Silvan-style full-art proxies instead of the imported edition. The importer verifies physical faces first and then ranks community contributor/source and frame tags ahead of DPI, preferring English/readable metadata and avoiding placeholders. If no matching community frame is available, it considers official English printings and other community artwork. If no alternative is available, it falls back to the original verified card. This is metadata-based, not a visual guarantee; official double-faced pairs and rules-distinct tokens retain their special handling.
+New ordinary cards default to any readable frame, with no preferred contributor. Users can choose a frame, artist/contributor and optional metadata keywords in **Configurar estilo preferido**. The importer verifies physical faces first and then ranks community contributor/source and frame tags ahead of DPI, preferring English/readable metadata and avoiding placeholders. If no matching community frame is available, it considers official English printings and other community artwork. If no alternative is available, it falls back to the original verified card. This is metadata-based, not a visual guarantee; official double-faced pairs and rules-distinct tokens retain their special handling.
 
-In **Elegir arte**, use **Preferir este estilo** on any ordinary-card option to remember its contributor and frame preference for future imports. This does not change the current image. **Usar arte** explicitly replaces the selected image in the shared bank. Existing downloaded artwork is never automatically replaced by imports, changing the preference, or bulk searches. The preference persists in `output/art_style.json`.
+In **Elegir arte**, use **Preferir este estilo** on any ordinary-card option to remember its contributor and frame preference for future imports. This does not change the current image. **Usar arte** explicitly selects a new version. In local single-user mode it retains the legacy one-selection-per-name behavior; in multi-user mode only the current project changes and the shared bank retains both versions. Existing downloaded artwork is never automatically replaced by imports, changing the preference, or bulk searches. The preference persists in `output/art_style.json` in local mode, or separately under each user's output directory in multi-user mode.
 
 For existing cards, **Aplicar estilo preferido al mazo** explicitly replaces matching artwork in the current deck; **Aplicar estilo a toda la colección** applies it across active deck projects. Both require confirmation, deduplicate shared cards, and process batches in parallel. By default the preferred contributor and frame must match; optionally allow other contributors with the same frame. Already-matching artwork, unmatched or failed downloads, official double-faced cards, tokens and manually uploaded images are preserved. Changes propagate to other decks sharing the same named image. Stop takes effect between batches. Make a backup of `input/` and `output/` before replacing artwork if you want to restore the previous versions.
 
