@@ -73,7 +73,7 @@ from typing import Any
 
 import requests
 
-from ..art_style import style_rank
+from ..art_style import style_rank, language_status, readable_option
 from ..models import ArtOption, DeckCard
 from .base import TCGStrategy
 
@@ -273,7 +273,7 @@ class MTGStrategy(TCGStrategy):
         if identifier is None:
             return True
         card = self._mpc_card(identifier)
-        return bool(card and self._mpc_image_url(card))
+        return bool(card and self._mpc_image_url(card) and self._mpc_readable(card))
 
     def manual_token_reference(self, name):
         """Resolve only token printings, never a regular card of the same name."""
@@ -317,7 +317,8 @@ class MTGStrategy(TCGStrategy):
             return card if checked is None else checked
         clean = _parse_card_reference(card.name)[0]
         options = [o for c in self._mpc_ranked_cards(clean)
-                   if not _is_mpc_stand_in(c) and (o := _mpc_art_option(c)) is not None]
+                   if not _is_mpc_stand_in(c) and (o := _mpc_art_option(c)) is not None
+                   and readable_option(o)]
         best = max(options, key=lambda o: style_rank(o, preference), default=None)
         if best and style_rank(best, preference)[:3] == (True, True, True) and (
                 not preference.get("source") or style_rank(best, preference)[3]):
@@ -326,8 +327,8 @@ class MTGStrategy(TCGStrategy):
         # Only do this extra lookup when MPC has no matching readable frame.
         prints = self._search_all_prints(f'!"{clean}" lang:en')
         candidates = [(o, c) for c in prints if _names_match(c, clean)
-                      and c.get("lang", "en") == "en"
-                      and (o := _art_option(c)) is not None]
+                      and _official_readable(c)
+                      and (o := _art_option(c)) is not None and readable_option(o)]
         if candidates:
             option, data = max(candidates, key=lambda pair: style_rank(pair[0], preference))
             if best is None or style_rank(option, preference) > style_rank(best, preference):
@@ -402,6 +403,9 @@ class MTGStrategy(TCGStrategy):
         identifier = _mpc_identifier(art)
         if identifier is not None:
             card = self._mpc_card(identifier)
+            if card is not None and not self._mpc_readable(card):
+                logger.warning("Rejected non-English/textless MPC art %s for %s", identifier, card_name)
+                return False
             pinned_url = self._mpc_image_url(card) if card is not None else None
             if pinned_url:
                 _log_mpc_choice(card_name, card)
@@ -416,7 +420,7 @@ class MTGStrategy(TCGStrategy):
         # unless '[scryfall:<art>]' asks for the official Scryfall image.
         forced = _is_forced_scryfall(art)
         art = _scryfall_art(art)
-        # MPC images are English: a preferred language goes through Scryfall.
+        # Explicit non-English CLI preferences use official localized images.
         same = None if forced or self.language else self._mpc_same_printing(card_name, art)
         same_url = self._mpc_image_url(same) if same is not None else None
         if same_url:
@@ -453,7 +457,7 @@ class MTGStrategy(TCGStrategy):
         else:
             art = _effective_art(card_name, _scryfall_art(art))
         card = self._resolve_card(card_name, art)
-        if card is None:
+        if card is None or (not self.language and not _official_readable(card)):
             return False
         back_url = self._extract_back_image_url(card)
         if not back_url:
@@ -579,7 +583,8 @@ class MTGStrategy(TCGStrategy):
             prints = self._search_all_prints(f'!"{clean_name}" include:extras')
         options.extend(_art_option(card) for card in prints)
         sets = self._scryfall_set_names()
-        return [_with_set_keywords(option, sets) for option in options if option is not None]
+        return [_with_set_keywords(option, sets) for option in options if option is not None
+                and (self.language or readable_option(option))]
 
     def _scryfall_set_names(self) -> dict[str, str]:
         """``{set code: set name}`` of every Scryfall set (fetched once per run).
@@ -660,8 +665,13 @@ class MTGStrategy(TCGStrategy):
         default art.
         """
         identifiers = self._mpc_search_identifiers(clean_name)
-        cards = [card for card in self._mpc_cards(identifiers) if self._mpc_image_url(card)]
-        return sorted(cards, key=lambda card: (_is_mpc_stand_in(card), -_mpc_dpi(card)))
+        cards = [card for card in self._mpc_cards(identifiers)
+                 if self._mpc_image_url(card) and self._mpc_readable(card)]
+        return sorted(cards, key=lambda card: (_is_mpc_stand_in(card),
+                      _mpc_language(card) != "english", -_mpc_dpi(card)))
+
+    def _mpc_readable(self, card):
+        return bool(self.language or _mpc_language(card) in ("english", "unknown"))
 
     def _lookup_mpc_back(self, clean_name: str) -> tuple[str | None, str | None]:
         """Resolve a double-faced back via MPC ``DFCPairs``.
@@ -735,7 +745,7 @@ class MTGStrategy(TCGStrategy):
                     "minimumDPI": 0,
                     "maximumDPI": 1500,
                     "maximumSize": 30,
-                    "languages": [],
+                    "languages": [self.language or "en"],
                     "includesTags": [],
                     "excludesTags": [],
                 },
@@ -915,6 +925,9 @@ class MTGStrategy(TCGStrategy):
     def _resolve_image_url(self, card_name: str, art: str | None = None) -> str | None:
         card = self._resolve_card(card_name, art)
         if card is not None:
+            if not self.language and not _official_readable(card):
+                logger.warning("No readable English printing available for %s", card_name)
+                return None
             return self._extract_image_url(card)
         # Moxfield fallback (its results carry no back-face imagery).
         art_set, _, _, _ = _parse_mtg_art(art)
@@ -938,7 +951,20 @@ class MTGStrategy(TCGStrategy):
             if card is not None and self.language:
                 card = self._localized_card(card, card_name)
             self._card_cache[key] = card
-        return self._card_cache[key]
+        card = self._card_cache[key]
+        if card is not None and not self.language and not _official_readable(card):
+            # The collection endpoint can return a localized printing too.
+            # Try its exact English counterpart; never relabel another
+            # printing or an unmatched double-faced pair as this one.
+            edition, number = card.get("set"), card.get("collector_number")
+            if edition and number is not None:
+                localized = self._api_get(f"/cards/{requests.utils.quote(str(edition))}/{requests.utils.quote(str(number))}/en", {})
+                if (localized and _official_readable(localized)
+                        and localized.get("set") == edition
+                        and str(localized.get("collector_number")) == str(number)
+                        and _names_match(localized, _parse_card_reference(card_name)[0])):
+                    self._card_cache[key] = card = localized
+        return card
 
     def _localized_card(self, card: dict[str, Any], card_name: str) -> dict[str, Any]:
         """The same printing in the preferred language, else the newest print
@@ -1509,6 +1535,17 @@ def _log_mpc_choice(card_name: str, card: dict[str, Any]) -> None:
     )
 
 
+def _mpc_language(card):
+    tags = card.get("tags")
+    text = str(card.get("name") or "") + " " + " ".join(str(t) for t in tags) if isinstance(tags, list) else str(card.get("name") or "")
+    return language_status(card.get("language") or card.get("lang"), text)
+
+
+def _official_readable(card):
+    code = str(card.get("lang") or "").lower()
+    return code in ("", "en") and not bool(card.get("textless"))
+
+
 def _mpc_art_option(card: dict[str, Any]) -> ArtOption | None:
     """Build the art-picker option of one MPC Autofill image."""
     identifier = card.get("identifier")
@@ -1521,7 +1558,8 @@ def _mpc_art_option(card: dict[str, Any]) -> ArtOption | None:
     keywords = " ".join(str(tag) for tag in tags) if isinstance(tags, list) else ""
     return ArtOption(
         value=f"{MPC_ART_PREFIX}{identifier}", label=label, image_url=image_url, keywords=keywords,
-        source=str(card.get("sourceName") or card.get("source") or "")
+        source=str(card.get("sourceName") or card.get("source") or ""),
+        language=str(card.get("language") or card.get("lang") or "")
     )
 
 
@@ -1753,8 +1791,10 @@ def _art_option(card: dict[str, Any]) -> ArtOption | None:
     keywords = " ".join(str(card.get(key) or "") for key in ("artist", "frame", "released_at", "lang"))
     if card.get("lang") not in (None, "en"):
         keywords += " non-English"
+    if card.get("textless"):
+        keywords += " textless"
     return ArtOption(value=value, label=label, image_url=image_url, keywords=keywords,
-                     source=str(card.get("artist") or ""))
+                     source=str(card.get("artist") or ""), language=str(card.get("lang") or ""))
 
 
 def _is_base_print(card: dict[str, Any]) -> bool:
