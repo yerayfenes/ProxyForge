@@ -1,5 +1,7 @@
 """Preferred full-art imports and explicit-only replacement regression tests."""
 from src.art_style import DEFAULT_STYLE, style_rank
+
+LEGACY_STYLE = {"source": "Silvan", "frame": "full-art"}
 from src.models import ArtOption, DeckCard
 from src.soriano import Soriano
 from src.strategies.mtg import MTGStrategy
@@ -19,8 +21,8 @@ def test_silvan_full_art_precedes_higher_dpi_standard_and_foreign():
         option("mpc:foreign","MPC · 1800 DPI", "SilvanMTG", "Full Art Japanese"),
         option("mpc:placeholder","MPC · 1800 DPI · Checklist", "SilvanMTG", "Full Art"),
     ]
-    assert max(choices, key=lambda a: style_rank(a, DEFAULT_STYLE)).value == "mpc:silvan"
-    assert max(choices[:2], key=lambda a: style_rank(a, DEFAULT_STYLE)).value == "mpc:other"
+    assert max(choices, key=lambda a: style_rank(a, LEGACY_STYLE)).value == "mpc:silvan"
+    assert max(choices[:2], key=lambda a: style_rank(a, LEGACY_STYLE)).value == "mpc:other"
 
 
 def test_real_strategy_ignores_imported_edition_after_verifying_faces(monkeypatch):
@@ -35,12 +37,12 @@ def test_real_strategy_ignores_imported_edition_after_verifying_faces(monkeypatc
         mpc("fullart", "SilvanMTG", 600, ["Full Art"])])
     monkeypatch.setattr(strategy, "_search_all_prints", lambda q: [])
     card = DeckCard(name="Blood Artist (avr) 86", quantity=2, art="avr:86")
-    selected = strategy.preferred_new_card(card, DEFAULT_STYLE)
+    selected = strategy.preferred_new_card(card, LEGACY_STYLE)
     assert selected.art == "mpc:fullart"
     assert selected.name == card.name and selected.quantity == 2
     official = card.model_copy(update={"requires_back":True,"art":"scryfall:avr:86"})
     monkeypatch.setattr(strategy,"soriano_faces",lambda card: official)
-    assert strategy.preferred_new_card(card, DEFAULT_STYLE) == official
+    assert strategy.preferred_new_card(card, LEGACY_STYLE) == official
 
 
 class StyledStrategy(FakeStrategy):
@@ -65,6 +67,8 @@ class StyledStrategy(FakeStrategy):
 def test_style_choice_persists_and_only_new_art_is_downloaded(tmp_path):
     strategy = StyledStrategy()
     app = Soriano(tmp_path, strategy)
+    assert app.art_style == DEFAULT_STYLE == {"source": "", "frame": "any"}
+    app.set_style_preference(LEGACY_STYLE)
     p = app.add(text="1 Blood Artist (avr) 86", tokens=False)
     assert p.resolved[0].card.art == "mpc:silvan"
     path = p.resolved[0].front_path
