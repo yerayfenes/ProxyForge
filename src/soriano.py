@@ -81,7 +81,7 @@ class Soriano:
         try:
             saved = json.loads(self.style_path.read_text(encoding="utf-8"))
             if isinstance(saved, dict) and saved.get("frame") in ("any", "full-art", "standard") and isinstance(saved.get("source"), str):
-                self.art_style = {"source": saved["source"], "frame": saved["frame"]}
+                self.art_style = validate_style(saved)
         except (OSError, ValueError):
             pass
         logging.info("Checking shared artwork bank and saved projects…")
