@@ -97,7 +97,9 @@ function drawCards() {
   $("cards").replaceChildren();
   const id=current.id;
   const query=$("card-filter").value.toLocaleLowerCase(), quality=$("quality-filter").value;
-  const visible=current.entries.filter(x=>(missingOnly ? (!x.excluded && isMissing(x)) : x.token===showTokens) && [x.name,x.search_name,x.back_name,x.back_search_name].some(n=>(n||"").toLocaleLowerCase().includes(query)) && (quality==="all" || (quality==="low" && (x.dpi||0)<600) || (quality==="unscanned" && x.versions===null)));
+  const flagged=x=>[x.language_status,x.back_language_status].some(s=>s==="foreign"||s==="textless");
+  const unknown=x=>x.language_status==="unknown"||x.back_language_status==="unknown";
+  const visible=current.entries.filter(x=>(missingOnly ? (!x.excluded && isMissing(x)) : x.token===showTokens) && [x.name,x.search_name,x.back_name,x.back_search_name].some(n=>(n||"").toLocaleLowerCase().includes(query)) && (quality==="all" || (quality==="low" && (x.dpi||0)<600) || (quality==="unscanned" && x.versions===null) || (quality==="language" && flagged(x)) || (quality==="language-unknown" && !flagged(x) && unknown(x))));
   if(!visible.length) $("cards").append(el("p",missingOnly?"No hay imágenes pendientes con estos filtros.":"No hay cartas con estos filtros.","empty-state"));
   for(const c of visible){
     const box=el("div",undefined,"card"+(isMissing(c)?" missing":"")), faces=el("div",undefined,"faces");
@@ -111,6 +113,11 @@ function drawCards() {
     if(c.back_search_name) box.append(el("small","Búsqueda del reverso: "+c.back_search_name));
     if(!c.front) box.append(el("small","Falta anverso","error"));
     if((c.requires_back||c.back_name)&&!c.back) box.append(el("small","Falta reverso","error"));
+    if(!custom){
+      for(const [label,language] of [["Anverso",c.language_status],["Reverso",c.back_language_status]]){
+        if(language==="foreign"||language==="textless")box.append(el("small",label+": "+(language==="foreign"?"Idioma no inglés":"Sin texto de reglas"),"error"));
+      }
+    }
     if(c.dpi) box.append(el("span",c.dpi+" DPI de origen","dpi "+(c.dpi>=600?"good":"low")));
     for(const [label,padding] of [["Anverso",c.padding],["Reverso",c.back_padding]]){
       const note=paddingLabel(padding);if(note)box.append(el("small",label+": "+note,"padding-note"));
@@ -127,6 +134,7 @@ function drawCards() {
     $("cards").append(box);
   }
 }
+function languageLabel(s){return s==="english"?"Inglés (metadatos)":s==="foreign"?"No inglés":s==="textless"?"Sin texto":"Idioma sin verificar";}
 function paddingLabel(p){if(!p)return "";if(p.zoom>1)return "Borde ajustado en PDF (+"+Math.round((p.zoom-1)*100)+"% de escala)";if(Math.min(...p.borders_mm)>=3.8)return "Borde ancho: revisar manualmente";return "";}
 let imageRevision=0;
 function isMissing(c){return !c.front||((c.requires_back||c.back_name)&&!c.back);}
@@ -170,7 +178,7 @@ async function showSharedArts(){
   for(const a of records){
     const box=el("div",undefined,"card"),img=el("img");
     img.loading="lazy";img.alt=a.label;img.src=a.image_url;
-    const label=el("small",(a.source?a.source+" · ":"")+a.label+" · "+a.dpi+" DPI"+(a.pair?" · dos caras oficiales":""));
+    const label=el("small",(a.source?a.source+" · ":"")+a.label+" · "+a.dpi+" DPI · "+languageLabel(a.language_status)+(a.pair?" · dos caras oficiales":""));
     const button=el("button","Usar arte compartido");
     button.onclick=()=>run(async()=>{await changeCard(artIndex,{shared_art:a.id,face:artFace});$("art-dialog").close();},"Seleccionando arte guardado…");
     box.append(img,label,button);$("shared-arts").append(box);
@@ -181,12 +189,12 @@ async function arts(append,fresh=false){
   $("art-status").textContent="Consultando MPC Autofill y Scryfall…";
   const r=await api("/api/projects/"+current.id+"/arts/"+artIndex+"?q="+encodeURIComponent($("query").value)+"&offset="+artOffset+"&face="+artFace+"&fresh="+(fresh?"1":"0"));
   if(!append)bestOption=r.options[0]||null;
-  $("art-status").textContent=r.total?r.total+" versiones · estilo preferido primero":"Sin resultados. Prueba otro nombre de búsqueda, usa el nombre sin edición o sube la imagen manualmente.";
+  $("art-status").textContent=r.total?r.total+" versiones · sin idiomas no ingleses conocidos · estilo preferido primero":"Sin resultados. Prueba otro nombre de búsqueda, usa el nombre sin edición o sube la imagen manualmente.";
   for(const a of r.options){
     const box=el("div",undefined,"card"),img=el("img");img.loading="lazy";img.alt=a.label;img.referrerPolicy="no-referrer";
     if(/^https:\/\//.test(a.image_url))img.src=a.image_url;
     const b=el("button","Usar arte");b.onclick=()=>run(async()=>{await changeCard(artIndex,{art:a.value,face:artFace});$("art-dialog").close();},"Descargando arte…");
-    box.append(img,el("small",a.label),b);
+    box.append(img,el("small",a.label),el("small",languageLabel(a.language_status)),b);
     const c=current.entries.find(x=>x.index===artIndex);
     if(artFace==="front"&&!c.token&&!c.requires_back){const style=el("button","Preferir este estilo","secondary");style.onclick=()=>run(async()=>{await api("/api/projects/"+current.id+"/art-style/"+artIndex,{art:a.value,face:artFace});await refresh();await arts(false);},"Guardando estilo para nuevas cartas…");box.append(style);}
     $("arts").append(box);
@@ -223,6 +231,29 @@ async function scanProjects(ids,fresh,best,scope=null){
     if(current){current=await api("/api/projects/"+current.id);await drawDetail();}
   }
 }
+
+$("review-languages").onclick=()=>run(async()=>{
+  if(!current||current.kind!=="deck")return;
+  const id=current.id, entries=current.entries.filter(c=>!c.excluded);
+  let done=0, errors=0;
+  stopScan=false;$("scan-stop").hidden=false;
+  const bar=$("scan-progress");bar.hidden=false;bar.max=Math.max(1,entries.length);bar.value=0;
+  try{
+    for(let i=0;i<entries.length;i+=24){
+      if(stopScan)break;
+      const batch=entries.slice(i,i+24);
+      $("scan-status").textContent=done+"/"+entries.length+" · revisando metadatos de idioma";
+      try{await api("/api/projects/"+id+"/review-languages",{indexes:batch.map(c=>c.index)});}catch(e){errors++;console.warn(e);}
+      done+=batch.length;bar.value=done;
+    }
+  }finally{
+    $("scan-stop").hidden=true;
+    current=await api("/api/projects/"+id);
+    const flagged=current.entries.filter(c=>!c.excluded&&[c.language_status,c.back_language_status].some(s=>s==="foreign"||s==="textless")).length;
+    $("scan-status").textContent=(stopScan?"Revisión detenida":"Revisión terminada")+" · "+done+"/"+entries.length+" · "+flagged+" referencias señaladas"+(errors?" · "+errors+" lotes con error":"")+". No se cambiaron imágenes.";
+    $("quality-filter").value="language";await drawDetail();
+  }
+},"Revisando idiomas sin cambiar imágenes…");
 
 let removeId=null;
 $("remove-project").onclick=()=>{
