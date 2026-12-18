@@ -20,7 +20,7 @@ from .exporter import Exporter, estimate_print_dpi, _source_bleed_mm
 from .padding import analyze_padding
 from .previews import PreviewCache
 from .models import ArtOption, DeckCard, ResolvedCard
-from .art_style import DEFAULT_STYLE, style_from_option, style_rank, validate_style
+from .art_style import DEFAULT_STYLE, style_from_option, style_rank, validate_style, option_language, readable_option
 from .image_bank import card_name, name_key, filename, write_png
 from .moxfield import import_deck_url
 from .parser import parse_deck_text
@@ -70,6 +70,11 @@ class Soriano:
             self.catalog = json.loads(self.catalog_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             self.catalog = {}
+        self.language_path = self.output / "art_languages.json"
+        try:
+            self.languages = json.loads(self.language_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            self.languages = {}
         self.legacy_selection_path = self.output / "art_selection.json"
         self.selection_path = self.output / "art_bank.json"
         try:
@@ -147,6 +152,77 @@ class Soriano:
     def valid(path):
         return path is not None and Path(path).is_file()
 
+    @staticmethod
+    def language_key(name, art):
+        return card_name(name).casefold() + "|" + (art or "").removeprefix("scryfall:")
+
+    def remember_languages(self, name, options):
+        for option in options:
+            status = option_language(option)
+            key = self.language_key(name, option.value)
+            if status != "unknown" or key not in self.languages:
+                self.languages[key] = status
+
+    def save_languages(self):
+        tmp = self.language_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.languages, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(self.language_path)
+
+    def art_language(self, name, art):
+        if not name or not art or art.startswith("file:"):
+            return "unknown"
+        key = self.language_key(name, art)
+        if key in self.languages:
+            return self.languages[key]
+        for data in self.catalog.get(name, []):
+            option = ArtOption.model_validate(data)
+            if option.value.removeprefix("scryfall:") == art.removeprefix("scryfall:"):
+                return option_language(option)
+        # Freshly imported MPC documents are already in memory.
+        if art.startswith("mpc:"):
+            from .strategies.mtg import _mpc_language
+            data = getattr(self.strategy, "_mpc_card_cache", {}).get(art[4:])
+            if data:
+                return _mpc_language(data)
+        return "unknown"
+
+    def record_language(self, record):
+        if not record:
+            return "unknown"
+        status = self.art_language(record.get("search_name") or record.get("name"), record.get("art"))
+        if status != "unknown":
+            return status
+        if record.get("option"):
+            return option_language(ArtOption.model_validate(record["option"]))
+        return record.get("language_status", "unknown")
+
+    def review_languages(self, p, indexes):
+        """Review provider metadata for selected images, without changing pixels."""
+        indexes = list(dict.fromkeys(indexes))
+        if len(indexes) > 100:
+            raise ValueError("Máximo 100 referencias por lote.")
+        refs = []
+        for i in indexes:
+            item = self.index(p, i)
+            card = item.card
+            if p.kind == "custom_tokens":
+                continue
+            if card.art and not card.art.startswith("file:"):
+                refs.append((self.lookup_name(card), card.art))
+            if card.back_name and card.back_art and not card.back_art.startswith("file:"):
+                refs.append((self.lookup_name(card, "back"), card.back_art))
+        review = getattr(self.strategy, "review_art_languages", None)
+        if review:
+            for (name, art), status in review(list(dict.fromkeys(refs))).items():
+                key = self.language_key(name, art)
+                if status != "unknown" or key not in self.languages:
+                    self.languages[key] = status
+        for name, art in refs:
+            status = self.art_language(name, art)
+            self.languages.setdefault(self.language_key(name, art), status)
+        self.save_languages()
+        return {"reviewed": len(refs)}
+
     def bank_record(self, name, token=False, pair=False, paired=False):
         key = name_key(name, token)
         record = self.selections.get(key)
@@ -166,7 +242,7 @@ class Soriano:
         card = item.card
         _, choice = self.bank_record(card.name, token, card.requires_back, bool(card.back_name))
         paths, arts = {}, {}
-        if choice and self.valid(choice.get("path")):
+        if choice and self.valid(choice.get("path")) and self.record_language(choice) not in ("foreign", "textless"):
             if choice.get("back_path"):
                 if self.valid(choice["back_path"]):
                     paths.update(front_path=Path(choice["path"]), back_path=Path(choice["back_path"]))
@@ -179,7 +255,7 @@ class Soriano:
                 arts["search_name"] = choice["search_name"]
         if card.back_name and not card.requires_back:
             _, choice = self.bank_record(card.back_name, token, paired=True)
-            if choice and self.valid(choice.get("path")):
+            if choice and self.valid(choice.get("path")) and self.record_language(choice) not in ("foreign", "textless"):
                 paths["back_path"] = Path(choice["path"])
                 arts["back_art"] = choice.get("art")
                 if choice.get("search_name"):
@@ -225,7 +301,7 @@ class Soriano:
         write_png(Path(path), target)
         entry = {"name": name, "art": art, "path": str(target),
                  "dpi": estimate_print_dpi(target) or 0, "manual": manual,
-                 "search_name": alias}
+                 "search_name": alias, "language_status": self.art_language(alias or name, art)}
         if pair:
             reverse = filename(self.cache, key, name, self.selections, back=True)
             write_png(Path(item.back_path), reverse)
@@ -580,6 +656,8 @@ class Soriano:
                 "requires_back": card.requires_back, "back_name": card.back_name,
                 "art": card.art, "front": bool(front), "back": bool(back),
                 "back_art": card.back_art, "search_name": card.search_name, "back_search_name": card.back_search_name,
+                "language_status": self.art_language(self.lookup_name(card), card.art),
+                "back_language_status": self.art_language(self.lookup_name(card, "back"), card.back_art) if card.back_name else None,
                 "clean_name": _parse_card_reference(self.lookup_name(card))[0],
                 "back_clean_name": _parse_card_reference(self.lookup_name(card, "back"))[0] if card.back_name else None,
                 "versions": len(self.catalog[self.lookup_name(card)]) if self.lookup_name(card) in self.catalog else None,
@@ -819,6 +897,8 @@ class Soriano:
             if art and art.startswith("file:") and art[5:] not in self.backs():
                 raise ValueError("Imagen local no válida.")
             face = data.get("face", "front")
+            if self.art_language(self.lookup_name(card, face), art) in ("foreign", "textless"):
+                raise ValueError("Elige un arte en inglés con texto de reglas.")
             if face not in ("front", "back") or (face == "back" and not card.back_name):
                 raise ValueError("Cara no válida.")
             if card.requires_back and (face != "front" or not art or not art.startswith("scryfall:")):
@@ -1013,13 +1093,16 @@ class Soriano:
                 reset = getattr(self.strategy, "reset_art_search", None)
                 if reset:
                     reset()
+            self.remember_languages(name, [ArtOption.model_validate(a) for a in self.catalog.get(name, [])])
             options = self.strategy.list_art_options(name)
+            self.remember_languages(name, options)
+            self.save_languages()
             options = sorted(options, key=self.option_dpi, reverse=True)
             self.catalog[name] = [a.model_dump(mode="json") for a in options]
             tmp = self.catalog_path.with_suffix(".tmp")
             tmp.write_text(json.dumps(self.catalog, ensure_ascii=False), encoding="utf-8")
             tmp.replace(self.catalog_path)
-        return [ArtOption.model_validate(a) for a in self.catalog[name]]
+        return [option for a in self.catalog[name] if readable_option(option := ArtOption.model_validate(a))]
 
     def scan_batch(self, p, indexes, fresh=False, best=False, reset=False):
         """Fetch artwork catalogs for a group, then apply upgrades in one write.
@@ -1074,8 +1157,11 @@ class Soriano:
                     else:
                         data = [a.model_dump(mode="json") for a in options]
                         for name in refs:
+                            self.remember_languages(name, [ArtOption.model_validate(a) for a in self.catalog.get(name, [])])
+                            self.remember_languages(name, options)
                             self.catalog[name] = data
         if names or copied:
+            self.save_languages()
             tmp = self.catalog_path.with_suffix(".tmp")
             tmp.write_text(json.dumps(self.catalog, ensure_ascii=False), encoding="utf-8")
             tmp.replace(self.catalog_path)
@@ -1096,7 +1182,7 @@ class Soriano:
                 dpi = 0
                 options = [ArtOption.model_validate(v) for v in self.catalog.get(self.lookup_name(card), [])]
                 options.sort(key=lambda o: style_rank(o, self.art_style), reverse=True)
-                eligible = [o.value for o in options if self.option_dpi(o) > dpi
+                eligible = [o.value for o in options if readable_option(o) and self.option_dpi(o) > dpi
                             and (o.value != card.art or not self.valid(item.front_path))]
                 if eligible:
                     candidates.setdefault(k, (i, dpi, card, eligible))
@@ -1286,7 +1372,7 @@ class Soriano:
         options.sort(key=lambda o: style_rank(o, self.art_style), reverse=True)
         offset = max(0, int(offset))
         return {"total": len(options), "options": [
-            dict(a.model_dump(mode="json"), dpi=self.option_dpi(a)) for a in options[offset:offset+48]]}
+            dict(a.model_dump(mode="json"), dpi=self.option_dpi(a), language_status=option_language(a)) for a in options[offset:offset+48]]}
 
     def order(self, ids):
         projects = [self.get(pid) for pid in dict.fromkeys(ids)]
