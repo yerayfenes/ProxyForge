@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import re
+import time
 from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 from pathlib import Path
 from typing import NamedTuple
 
@@ -13,7 +17,8 @@ from PIL import Image
 
 from .models import DeckCard, ResolvedCard
 from .parser import FILE_ART_PREFIX, format_deck, is_file_art
-from .pdf import PdfWriter, ToneAdjustment, draw_image_ops, line_ops
+from .pdf import PdfWriter, ToneAdjustment, draw_image_ops, line_ops, _image_object_from_source
+from .padding import analyze_padding, measure_padding
 from .strategies.base import TCGStrategy
 
 logger = logging.getLogger(__name__)
@@ -57,6 +62,9 @@ PAGE_HEIGHT_MM = 297.0
 PAGE_MARGIN_MM = 5.0
 # Gutter (separation) between adjacent cards: 3 mm of clean white paper.
 CARD_GAP_MM = 3.0
+# Soriano: two independent 2 mm bleeds plus 1 mm clearance.
+SORIANO_BLEED_MM = 2.0
+SORIANO_GAP_MM = 5.0
 
 
 class Exporter:
@@ -92,6 +100,8 @@ class Exporter:
         foil_tone: ToneAdjustment | None = None,
         default_back: Path | None = None,
         merge_faces: bool = False,
+        soriano: bool = False,
+        shared_images_dir: Path | None = None,
     ) -> None:
         """Configure the exporter.
 
@@ -124,7 +134,16 @@ class Exporter:
         self.page_width_mm = page_width_mm
         self.page_height_mm = page_height_mm
         self.page_margin_mm = page_margin_mm
-        self.card_gap_mm = card_gap_mm
+        self.card_gap_mm = SORIANO_GAP_MM if soriano else card_gap_mm
+        self.soriano = soriano
+        try:
+            self.pdf_workers = max(1, min(8, int(os.environ.get("PROXYFORGE_PDF_WORKERS", "4"))))
+        except ValueError:
+            self.pdf_workers = 4
+        self.shared_images_dir = shared_images_dir
+        # Striped locks keep two workers from writing the same cached face.
+        self._image_locks = [Lock() for _ in range(128)]
+        self.bleed_mm = SORIANO_BLEED_MM if soriano else BLEED_MM
         self.target_dpi = target_dpi
         self.foil_tone = foil_tone
         self.default_back = default_back
@@ -168,6 +187,7 @@ class Exporter:
         deck_name: str,
         cards: list[DeckCard],
         on_progress: Callable[[int, int, DeckCard], None] | None = None,
+        *, workers: int = 1,
     ) -> list[ResolvedCard]:
         """Download phase: fetch every unique face image once.
 
@@ -194,11 +214,22 @@ class Exporter:
             One :class:`ResolvedCard` per (expanded) entry in deck order,
             including failed ones (``front_path is None``).
         """
-        images_dir = self.output_base / deck_name / "images"
+        images_dir = self.shared_images_dir or (self.output_base / deck_name / "images")
         images_dir.mkdir(parents=True, exist_ok=True)
         cards = self._expand_cards(cards)
         # Let each strategy batch its lookups (e.g. one MPC search per deck).
         self._prefetch(cards)
+        if workers > 1 and len(cards) > 1:
+            # All metadata prefetch happens above; results retain deck order.
+            # The caller opts in only for thread-safe strategies.
+            with ThreadPoolExecutor(max_workers=min(workers, len(cards))) as pool:
+                results = pool.map(lambda card: self._resolve_card(card, images_dir, {}), cards)
+                resolved = []
+                for index, result in enumerate(results):
+                    resolved.append(result)
+                    if on_progress is not None:
+                        on_progress(index, len(cards), cards[index])
+                return resolved
         unique: dict[str, Path] = {}
         resolved: list[ResolvedCard] = []
         for index, card in enumerate(cards):
@@ -253,6 +284,9 @@ class Exporter:
         deck_dir = self.output_base / deck_name
         deck_dir.mkdir(parents=True, exist_ok=True)
 
+        if self.soriano:
+            return self._render_soriano(deck_dir, deck_name, resolved)
+
         pdf_paths: list[Path] = []
         for foil, prefix, tag in ((False, "", "PDF"), (True, "foil_", "Foil PDF")):
             group = [
@@ -293,6 +327,64 @@ class Exporter:
             raise RuntimeError("No images available to build the PDF.")
         return pdf_paths
 
+    def _render_soriano(
+        self, deck_dir: Path, deck_name: str, resolved: list[ResolvedCard]
+    ) -> list[Path]:
+        """One interleaved duplex PDF per finish, with identical A4 cut grids."""
+        if any(r.card.sheet is not None for r in resolved):
+            raise ValueError("Soriano mode only supports card-sized entries.")
+        for item in resolved:
+            if item.front_path is None or not item.front_path.is_file():
+                raise ValueError(f"Missing front image for {item.card.name}; resolve it first.")
+            if item.card.requires_back and (item.back_path is None or not item.back_path.is_file()):
+                raise ValueError(f"Missing required reverse for {item.card.name}.")
+            back = self._back_of(item)
+            if not item.card.front_only and (back is None or not back.is_file()):
+                raise ValueError(
+                    f"Missing back for {item.card.name}. Upload a common back or resolve its own back."
+                )
+
+        geo = self._page_geometry()
+        self._validate_soriano_geometry(geo)
+        per_page = geo.cols * geo.rows
+        # The same trim grid on every page, even when the last sheet is partial.
+        cells = [(c, r) for r in range(geo.rows) for c in range(geo.cols)]
+        crop_marks = self._crop_mark_ops(geo, cells)
+        paths = []
+        for foil, prefix in ((False, ""), (True, "foil_")):
+            pairs = [
+                (item.front_path, self._back_of(item), item.card.quantity)
+                for item in resolved if item.card.foil == foil
+            ]
+            if not pairs:
+                continue
+            fronts, backs = self._expand_paired_slots(pairs)
+            tone = self.foil_tone if foil else None
+            path = deck_dir / f"{prefix}soriano_{deck_name}.pdf"
+            started = time.monotonic()
+            unique = list(dict.fromkeys(p for p in fronts + backs if p is not None))
+            logger.info("Preparing %d unique print images with %d workers", len(unique), self.pdf_workers)
+            with PdfWriter(square_corners=True, stream_path=path) as writer:
+                geometry = self._prepare_print_images(writer, unique, tone)
+                for start in range(0, len(fronts), per_page):
+                    for is_back, slots in ((False, fronts), (True, backs)):
+                        ops = []
+                        for index, image in enumerate(slots[start:start + per_page]):
+                            if image is None:
+                                continue
+                            col, row = index % geo.cols, index // geo.cols
+                            if is_back:
+                                col = geo.cols - 1 - col
+                            ops.append(self._card_ops(writer, geo, image, col, row, tone, geometry))
+                        ops.append(crop_marks)
+                        writer.add_page(geo.page_w, geo.page_h, "\n".join(ops))
+                writer.save(path)
+            logger.info("PDF ready: %.1f MiB in %.2fs", path.stat().st_size/1048576, time.monotonic()-started)
+            paths.append(path)
+        if not paths:
+            raise RuntimeError("No images available to build the PDF.")
+        return paths
+
     def _back_of(self, item: ResolvedCard) -> Path | None:
         """Back image printed behind ``item``: its own, else ``default_back``.
 
@@ -302,7 +394,7 @@ class Exporter:
         if item.back_path is not None:
             return item.back_path
         card = item.card
-        if self.default_back is None or card.front_only or card.back_name:
+        if self.default_back is None or card.front_only or card.back_name or card.requires_back:
             return None
         return self.default_back
 
@@ -411,6 +503,22 @@ class Exporter:
     # ------------------------------------------------------------------
     # De-duplicated downloads
     # ------------------------------------------------------------------
+    def cache_key(self, tcg: str | None, name: str, art: str | None, automatic_back: bool = False) -> str:
+        """Stable key for one printing and face, independent of project."""
+        own = is_file_art(art) and not automatic_back
+        if self.shared_images_dir is not None:
+            game = "local" if own else (tcg or self.strategy.name)
+            # Pinned source identifiers are stronger than display names.
+            identity = art if own or (art or "").startswith(("mpc:", "scryfall:")) else repr((name.casefold(), art))
+            tag = "" if own else getattr(self._strategy_for(tcg), "image_tag", "")
+            digest = hashlib.sha256(repr((game, identity, tag, automatic_back)).encode()).hexdigest()[:32]
+            return f"{game}_{digest}"
+        key = _image_key(name, art) if own else _game_key(tcg, name, art)
+        if automatic_back:
+            key += "_back"
+        tag = "" if own else getattr(self._strategy_for(tcg), "image_tag", "")
+        return f"{key}_{tag}" if tag else key
+
     def _fetch_single_image(
         self,
         tcg: str | None,
@@ -425,31 +533,33 @@ class Exporter:
         (``local`` strategy), whatever the card's game.
         """
         own_file = is_file_art(art)
-        key = _image_key(name, art) if own_file else _game_key(tcg, name, art)
+        if self.soriano and not own_file:
+            strategy = self._strategy_for(tcg)
+            verify_language = getattr(strategy, "allow_english_art", None)
+            if verify_language and not verify_language(name, art):
+                logger.warning("Rejected cached or requested non-English artwork for '%s'", name)
+                return None
+        key = self.cache_key(tcg, name, art)
         if key in unique:
             return unique[key]
-        tag = "" if own_file else getattr(self._strategy_for(tcg), "image_tag", "")
-        if tag:
-            key = f"{key}_{tag}"
-            if key in unique:
-                return unique[key]
         image_path = images_dir / f"{key}.png"
-        if not image_path.exists():
-            logger.info("Fetching image for '%s'...", name)
-            if own_file:
-                strategy = self._strategy_for("local")
-                source_name, source_art = art[len(FILE_ART_PREFIX):], None
-            else:
-                strategy = self._strategy_for(tcg)
-                source_name, source_art = name, art
-            ok = strategy is not None and strategy.fetch_card_image(
-                source_name, str(image_path), art=source_art
-            )
-            if not ok:
-                logger.warning("Failed to fetch image for '%s'", name)
-                if image_path.exists():
-                    image_path.unlink(missing_ok=True)
-                return None
+        with self._image_locks[hash(key) % len(self._image_locks)]:
+            if not image_path.exists():
+                logger.info("Fetching image for '%s'...", name)
+                if own_file:
+                    strategy = self._strategy_for("local")
+                    source_name, source_art = art[len(FILE_ART_PREFIX):], None
+                else:
+                    strategy = self._strategy_for(tcg)
+                    source_name, source_art = name, art
+                ok = strategy is not None and strategy.fetch_card_image(
+                    source_name, str(image_path), art=source_art
+                )
+                if not ok:
+                    logger.warning("Failed to fetch image for '%s'", name)
+                    if image_path.exists():
+                        image_path.unlink(missing_ok=True)
+                    return None
         unique[key] = image_path
         return image_path
 
@@ -471,13 +581,31 @@ class Exporter:
         strategy = self._strategy_for(tcg)
         if strategy is None:
             return ResolvedCard(card=card)
-        card = self._pin_card(card, strategy)
+        verify_faces = getattr(strategy, "soriano_faces", None) if self.soriano else None
+        if verify_faces is not None:
+            checked = verify_faces(card)
+            if checked is None:
+                logger.warning("Cannot verify physical faces for '%s'; blocking Soriano export.", card.name)
+                return ResolvedCard(card=card)
+            card = checked
+            # Single-faced cards may have an explicit paired token back.
+            # Do not let an MPC name-only DFC match override Scryfall.
+            if not card.requires_back:
+                art = card.art if is_file_art(card.art) else strategy.pin_art(card.name, card.art)
+                back_art = card.back_art
+                if card.back_name and not is_file_art(back_art):
+                    back_art = strategy.pin_art(card.back_name, back_art)
+                card = card.model_copy(update={"art": art, "back_art": back_art})
+        else:
+            card = self._pin_card(card, strategy)
         front_path = self._fetch_single_image(tcg, card.name, card.art, images_dir, unique)
         if front_path is None:
             return ResolvedCard(card=card)
         if card.front_only:
             return ResolvedCard(card=card, front_path=front_path)
         if not card.back_name:
+            if verify_faces is not None and not card.requires_back:
+                return ResolvedCard(card=card, front_path=front_path)
             back_path = self._fetch_automatic_back(
                 strategy, tcg, card.name, _strategy_art(card.art), images_dir, unique
             )
@@ -519,8 +647,8 @@ class Exporter:
                 update["back_name"], update["back_art"] = back
         return card.model_copy(update=update) if update else card
 
-    @staticmethod
     def _fetch_automatic_back(
+        self,
         strategy: TCGStrategy,
         tcg: str | None,
         name: str,
@@ -533,21 +661,20 @@ class Exporter:
         Used only when the decklist line names no explicit back. The file
         is stored next to the front image under ``<front key>_back.png``.
         """
-        key = f"{_game_key(tcg, name, art)}_back"
-        if strategy.image_tag:
-            key = f"{key}_{strategy.image_tag}"
+        key = self.cache_key(tcg, name, art, automatic_back=True)
         if key in unique:
             return unique[key]
         image_path = images_dir / f"{key}.png"
-        if not image_path.exists():
-            if not strategy.fetch_card_back_image(
-                name, str(image_path), art=art
-            ):
-                if image_path.exists():
-                    image_path.unlink(missing_ok=True)
-                return None
+        with self._image_locks[hash(key) % len(self._image_locks)]:
             if not image_path.exists():
-                return None
+                if not strategy.fetch_card_back_image(
+                    name, str(image_path), art=art
+                ):
+                    if image_path.exists():
+                        image_path.unlink(missing_ok=True)
+                    return None
+                if not image_path.exists():
+                    return None
         unique[key] = image_path
         return image_path
 
@@ -610,7 +737,7 @@ class Exporter:
         # Bleed must never overrun the gutter (a white strip has to remain
         # between adjacent cards) nor the page margin (outer bleed stays on
         # the sheet).
-        bleed = _mm_to_pt(min(BLEED_MM, self.card_gap_mm / 2.0, self.page_margin_mm))
+        bleed = _mm_to_pt(min(self.bleed_mm, self.card_gap_mm / 2.0, self.page_margin_mm))
         # Center the grid block on the page so outer crop marks always sit
         # inside the sheet (never clipped at the page edge).
         block_w = cols * card_w + (cols - 1) * gap
@@ -627,6 +754,18 @@ class Exporter:
             start_x=(page_w - block_w) / 2,
             start_y=(page_h - block_h) / 2,
         )
+
+    @staticmethod
+    def _validate_soriano_geometry(geo: _Geometry) -> None:
+        """Reject layouts that silently shrink bleed or clip guillotine marks."""
+        tolerance = 1e-6
+        if geo.bleed + tolerance < _mm_to_pt(SORIANO_BLEED_MM):
+            raise ValueError("Soriano requires at least 2 mm of bleed on each side.")
+        if geo.gap + tolerance < 2 * geo.bleed:
+            raise ValueError("Soriano requires independent, non-overlapping bleed areas.")
+        required_margin = geo.bleed + _mm_to_pt(CROP_MARK_LENGTH_MM + CROP_MARK_THICKNESS_MM / 2)
+        if min(geo.start_x, geo.start_y) + tolerance < required_margin:
+            raise ValueError("Soriano crop marks must fit inside the paper margins.")
 
     def _image_size(self, source_bleed_mm: float) -> tuple[int, int] | None:
         """Pixel size cards are resampled to (``None`` = source pixels).
@@ -808,6 +947,31 @@ class Exporter:
         rows = max(1, int((usable_h + self.card_gap_mm) // cell_h))
         return cols, rows
 
+    def _prepare_print_images(self, writer, paths, tone):
+        """Decode each source once, register images in deterministic order.
+
+        Small batches bound memory even for 1200 DPI cards. Only the main
+        thread writes PDF objects; compressed images are streamed to disk.
+        """
+        def prepare(path):
+            with Image.open(path) as source:
+                bleed = _bleed_from_dimensions(*source.size)
+                zoom = measure_padding(source, bleed).zoom
+                size = self._image_size(bleed)
+                body = _image_object_from_source(path, source, size, tone, True)
+                return bleed, zoom, size, body
+
+        geometry = {}
+        with ThreadPoolExecutor(max_workers=self.pdf_workers) as pool:
+            for start in range(0, len(paths), self.pdf_workers):
+                batch = paths[start:start+self.pdf_workers]
+                for path, (bleed, zoom, size, body) in zip(batch, pool.map(prepare, batch)):
+                    writer.add_prepared_image(path, body, size, tone)
+                    geometry[path] = (bleed, zoom)
+                if start + len(batch) == len(paths) or (start+len(batch)) % 32 == 0:
+                    logger.info("Print images prepared: %d/%d", start+len(batch), len(paths))
+        return geometry
+
     def _card_ops(
         self,
         writer: PdfWriter,
@@ -816,6 +980,7 @@ class Exporter:
         col: int,
         row: int,
         tone: ToneAdjustment | None = None,
+        image_geometry=None,
     ) -> str:
         """Operators placing one card in grid slot ``(col, row)`` with bleed.
 
@@ -829,7 +994,11 @@ class Exporter:
         (where the crop marks point) coincides exactly with the visible
         card edge.
         """
-        source_bleed_mm = _source_bleed_mm(slot_path)
+        if image_geometry is not None:
+            source_bleed_mm, zoom = image_geometry[slot_path]
+        else:
+            source_bleed_mm = _source_bleed_mm(slot_path)
+            zoom = analyze_padding(slot_path, source_bleed_mm).zoom if self.soriano else 1.0
         name = writer.add_image(slot_path, self._image_size(source_bleed_mm), tone)
         w, h, b = geo.card_w, geo.card_h, geo.bleed
         s = _mm_to_pt(source_bleed_mm)
@@ -837,23 +1006,26 @@ class Exporter:
         # PDF user space starts at the bottom-left corner of the page.
         y = geo.page_h - (geo.start_y + row * (h + geo.gap)) - h
         # The whole image (card + source bleed) spans iw x ih points.
-        iw, ih = w + 2 * s, h + 2 * s
-        if s >= b:
-            return draw_image_ops(name, (iw, 0, 0, ih, x - s, y - s), (x - b, y - b, w + 2 * b, h + 2 * b))
+        iw, ih = (w + 2 * s) * zoom, (h + 2 * s) * zoom
+        # Uniform zoom uses only PDF transforms: source pixels stay untouched.
+        # The trim and outer bleed remain fixed, irrespective of the artwork.
+        sx, sy = (iw - w) / 2, (ih - h) / 2
+        if sx + 1e-8 >= b and sy + 1e-8 >= b:
+            return draw_image_ops(name, (iw, 0, 0, ih, x - sx, y - sy), (x - b, y - b, w + 2 * b, h + 2 * b))
         ops: list[str] = []
         if b > 0:
             # Strips reach _BLEED_OVERLAP_PT under the card so no hairline
             # gap shows between them; the card itself is drawn on top.
             # Mirroring around an edge at c maps the image origin to 2c - origin.
             o = _BLEED_OVERLAP_PT
-            left, right = x + s, x + 2 * w + s
-            bottom, top = y + s, y + 2 * h + s
+            left, right = x + sx, x + 2 * w + sx
+            bottom, top = y + sy, y + 2 * h + sy
             strips = (
                 # (clip x, clip y, clip w, clip h), (a, d, e, f) of [a 0 0 d e f]
-                ((x - b, y, b + o, h), (-iw, ih, left, y - s)),  # left, mirrored X
-                ((x + w - o, y, b + o, h), (-iw, ih, right, y - s)),  # right
-                ((x, y - b, w, b + o), (iw, -ih, x - s, bottom)),  # bottom, mirrored Y
-                ((x, y + h - o, w, b + o), (iw, -ih, x - s, top)),  # top
+                ((x - b, y, b + o, h), (-iw, ih, left, y - sy)),  # left, mirrored X
+                ((x + w - o, y, b + o, h), (-iw, ih, right, y - sy)),  # right
+                ((x, y - b, w, b + o), (iw, -ih, x - sx, bottom)),  # bottom, mirrored Y
+                ((x, y + h - o, w, b + o), (iw, -ih, x - sx, top)),  # top
                 ((x - b, y - b, b + o, b + o), (-iw, -ih, left, bottom)),  # corners: both
                 ((x + w - o, y - b, b + o, b + o), (-iw, -ih, right, bottom)),
                 ((x - b, y + h - o, b + o, b + o), (-iw, -ih, left, top)),
@@ -861,8 +1033,8 @@ class Exporter:
             )
             for clip, (a, d, e, f) in strips:
                 ops.append(draw_image_ops(name, (a, 0, 0, d, e, f), clip))
-        card_clip = (x, y, w, h) if s > 0 else None
-        ops.append(draw_image_ops(name, (iw, 0, 0, ih, x - s, y - s), card_clip))
+        card_clip = (x, y, w, h) if s > 0 or zoom > 1 else None
+        ops.append(draw_image_ops(name, (iw, 0, 0, ih, x - sx, y - sy), card_clip))
         return "\n".join(ops)
 
     def _crop_mark_ops(self, geo: _Geometry, cells: Iterable[tuple[int, int]]) -> str:
@@ -977,6 +1149,10 @@ def _source_bleed_mm(image_path: Path) -> float:
             width, height = image.size
     except OSError:
         return 0.0
+    return _bleed_from_dimensions(width, height)
+
+
+def _bleed_from_dimensions(width, height):
     px_per_mm = (height - width) / (CARD_HEIGHT_MM - CARD_WIDTH_MM)
     if px_per_mm <= 0:
         return 0.0

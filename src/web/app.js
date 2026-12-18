@@ -1,0 +1,441 @@
+"use strict";
+const $ = id => document.getElementById(id);
+let projects = [], selected = new Set(), current = null, showTokens = false;
+let multiuser=false;
+let artIndex = null, artFace = "front", artOffset = 0, busy = false, missingOnly = false, stopScan = false, bestOption = null;
+
+function el(tag, text, cls) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (cls) node.className = cls;
+  return node;
+}
+async function api(path, body) {
+  const response = await fetch(path, body === undefined ? {} : {
+    method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)
+  });
+  const result = await response.json();
+  if(response.status===401){window.location.replace("/");throw new Error("Sesión caducada.");}
+  if (!response.ok) throw new Error(result.error || "Error de conexión");
+  return result;
+}
+function status(text, error=false) {
+  $("status").textContent = text; $("status").className = error ? "error" : "";
+}
+async function run(fn, message="Procesando…") {
+  if (busy) return;
+  busy = true;
+  const buttons = [...document.querySelectorAll("button:not(:disabled)")].filter(b=>b.id!=="scan-stop" && b.id!=="close-art");
+  buttons.forEach(b => b.disabled = true);
+  status(message);
+  try { await fn(); status(""); }
+  catch(e) { status(e.message, true); if ($("art-dialog").open) $("art-status").textContent=e.message; }
+  finally { busy = false; buttons.forEach(b => b.disabled = false); }
+}
+function invalidate() { $("download").hidden = true; $("download").removeAttribute("href"); }
+function drawProjects() {
+  $("projects").replaceChildren();
+  $("order").replaceChildren();
+  for (const p of projects) {
+    const b = el("button", (p.kind==="custom_tokens"?"◆ ":"")+p.name, "project" + (current?.id===p.id ? " active" : ""));
+    b.onclick = () => run(() => openProject(p.id), "Abriendo proyecto…");
+    $("projects").append(b);
+    const label = el("label", undefined, "check");
+    const box = el("input"); box.type = "checkbox"; box.checked = selected.has(p.id);
+    box.onchange = () => { if(box.checked) selected.add(p.id); else selected.delete(p.id); invalidate(); counts(); };
+    label.append(box, el("span", p.name+" · "+p.cards+" + "+p.tokens));
+    $("order").append(label);
+  }
+  counts();
+}
+function counts() {
+  const chosen=projects.filter(p=>selected.has(p.id));
+  const n=chosen.reduce((a,p)=>a+p.cards+p.tokens,0);
+  $("count").textContent=chosen.length+" proyectos · "+n+" cartas y fichas · "+Math.ceil(n/9)+" hojas A4";
+}
+function styleLabel(style){return (style.source?style.source+" · ":"")+(style.frame==="full-art"?"Full art":style.frame==="standard"?"Marco clásico":"Cualquier marco")+(style.keywords?" · "+style.keywords:"");}
+async function refresh() {
+  const style=await api("/api/art-style");
+  $("preferred-style").textContent="Estilo preferido: "+styleLabel(style);
+  projects = await api("/api/projects");
+  selected = new Set([...selected].filter(id=>projects.some(p=>p.id===id)));
+  drawProjects();
+}
+async function openProject(id) {
+  current=await api("/api/projects/"+id); showTokens=current.kind==="custom_tokens"; missingOnly=false; $("card-filter").value=""; $("quality-filter").value="all";
+  await drawDetail(); drawProjects();
+}
+async function drawDetail() {
+  if(!current) return;
+  $("empty").hidden=true; $("detail").hidden=false;
+  $("title").textContent=current.name; $("project-name").value=current.name;
+  const custom=current.kind==="custom_tokens";
+  $("stats").textContent=custom?current.tokens+" tokens personalizados":current.cards+" cartas · "+current.tokens+" fichas";
+  $("custom-panel").hidden=!custom;$("deck-art-toolbar").hidden=custom;$("deck-tab").hidden=custom;$("retry").hidden=custom;
+  $("warnings").replaceChildren(...current.warnings.map(x=>el("p",x,"warning")));
+  const backs=await api("/api/backs");
+  $("back").replaceChildren();
+  for(const name of backs){const o=el("option",name);o.value=name;$("back").append(o);}
+  if(!backs.includes(current.common_back)){
+    const o=el("option",current.common_back+" (no disponible)");o.value=current.common_back;$("back").append(o);
+  }
+  $("back").value=current.common_back;
+  $("back-padding").textContent=paddingLabel(current.common_back_padding)||"Sin corrección automática de borde";
+  drawCards();
+}
+function drawCards() {
+  $("deck-tab").classList.toggle("active",!showTokens&&!missingOnly);
+  $("token-tab").classList.toggle("active",showTokens&&!missingOnly);
+  $("missing-tab").classList.toggle("active",missingOnly);
+  const custom=current.kind==="custom_tokens";
+  $("manual").hidden=custom||!showTokens||missingOnly;
+  $("quality-filter").options[2].disabled=custom;
+  const active=current.entries.filter(c=>!c.excluded);
+  const missing=active.filter(isMissing).length;
+  $("missing-tab").textContent="Faltantes ("+missing+")";
+  $("art-summary").textContent=active.filter(c=>c.versions!==null).length+"/"+active.length+" referencias analizadas · "+missing+" pendientes";
+  $("cards").replaceChildren();
+  const id=current.id;
+  const query=$("card-filter").value.toLocaleLowerCase(), quality=$("quality-filter").value;
+  const flagged=x=>[x.language_status,x.back_language_status].some(s=>s==="foreign"||s==="textless");
+  const unknown=x=>x.language_status==="unknown"||x.back_language_status==="unknown";
+  const visible=current.entries.filter(x=>(missingOnly ? (!x.excluded && isMissing(x)) : x.token===showTokens) && [x.name,x.search_name,x.back_name,x.back_search_name].some(n=>(n||"").toLocaleLowerCase().includes(query)) && (quality==="all" || (quality==="low" && (x.dpi||0)<600) || (quality==="unscanned" && x.versions===null) || (quality==="language" && flagged(x)) || (quality==="language-unknown" && !flagged(x) && unknown(x))));
+  if(!visible.length) $("cards").append(el("p",missingOnly?"No hay imágenes pendientes con estos filtros.":"No hay cartas con estos filtros.","empty-state"));
+  for(const c of visible){
+    const box=el("div",undefined,"card"+(isMissing(c)?" missing":"")), faces=el("div",undefined,"faces");
+    for(const face of ["front","back"]){
+      if(face==="back"&&!c.back&&!c.requires_back&&!c.back_name) continue;
+      if(c[face]) {const img=el("img");img.loading="lazy";img.alt=c.name+" "+face;img.src="/api/projects/"+id+"/image/"+c.index+"/"+face+"?trim=1&v="+encodeURIComponent((face==="back"?c.back_art:c.art)||"")+"-"+imageRevision;faces.append(img);}
+      else {const placeholder=el("button",face==="front"?"Subir anverso":"Subir reverso","missing-face");placeholder.onclick=()=>run(()=>openArts(c.index,face,false),"Abriendo carta…");faces.append(placeholder);}
+    }
+    box.append(faces,el("span",c.name,"name"));
+    if(c.search_name) box.append(el("small","Búsqueda: "+c.search_name));
+    if(c.back_search_name) box.append(el("small","Búsqueda del reverso: "+c.back_search_name));
+    if(!c.front) box.append(el("small","Falta anverso","error"));
+    if((c.requires_back||c.back_name)&&!c.back) box.append(el("small","Falta reverso","error"));
+    if(!custom){
+      for(const [label,language] of [["Anverso",c.language_status],["Reverso",c.back_language_status]]){
+        if(language==="foreign"||language==="textless")box.append(el("small",label+": "+(language==="foreign"?"Idioma no inglés":"Sin texto de reglas"),"error"));
+      }
+    }
+    if(c.dpi) box.append(el("span",c.dpi+" DPI de origen","dpi "+(c.dpi>=600?"good":"low")));
+    for(const [label,padding] of [["Anverso",c.padding],["Reverso",c.back_padding]]){
+      const note=paddingLabel(padding);if(note)box.append(el("small",label+": "+note,"padding-note"));
+    }
+    if(!custom)box.append(el("small",c.versions===null?"Versiones sin consultar":c.versions+" versiones encontradas"));
+    if(c.back_name) box.append(el("small","Reverso: "+c.back_name));
+    if(c.token&&!custom){const remove=el("button","Quitar de la lista","secondary");remove.onclick=()=>openTokenList(c.bank_key);box.append(remove);}
+    const label=el("label","Copias");const input=el("input");input.type="number";input.min=c.token?"0":"1";input.max="999";input.value=c.excluded?0:c.quantity;
+    input.onchange=()=>run(()=>changeCard(c.index,{quantity:Number(input.value)}),"Guardando cantidad…");
+    label.append(input);box.append(label);
+    const b=el("button",custom?"Cambiar anverso":c.requires_back?"Revisar caras oficiales":"Elegir arte","secondary");b.onclick=()=>run(()=>openArts(c.index,"front"),"Buscando artes…");box.append(b);
+    if(custom||c.requires_back||c.back_name){const back=el("button",custom?"Cambiar reverso":"Revisar reverso","secondary");back.onclick=()=>run(()=>openArts(c.index,"back"),"Buscando reverso…");box.append(back);}
+    if(!custom&&isMissing(c)){const edit=el("button","Editar nombre de búsqueda","secondary");edit.onclick=()=>run(()=>openArts(c.index,(!c.front||c.requires_back)?"front":"back",false),"Abriendo búsqueda…");box.append(edit);const manual=el("button","Subir imagen faltante");manual.onclick=()=>run(()=>openArts(c.index,c.front?"back":"front",false),"Abriendo carta…");box.append(manual);}
+    $("cards").append(box);
+  }
+}
+function languageLabel(s){return s==="english"?"Inglés (metadatos)":s==="foreign"?"No inglés":s==="textless"?"Sin texto":"Idioma sin verificar";}
+function paddingLabel(p){if(!p)return "";if(p.zoom>1)return "Borde ajustado en PDF (+"+Math.round((p.zoom-1)*100)+"% de escala)";if(Math.min(...p.borders_mm)>=3.8)return "Borde ancho: revisar manualmente";return "";}
+let imageRevision=0;
+function isMissing(c){return !c.front||((c.requires_back||c.back_name)&&!c.back);}
+async function update(path, data) {
+  current=await api("/api/projects/"+current.id+path,data);
+  imageRevision++; invalidate(); await refresh(); await drawDetail();
+}
+async function changeCard(i,data){await update("/cards/"+i,data);}
+function encodeFile(file){
+  return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result.split(",")[1]);reader.onerror=reject;reader.readAsDataURL(file);});
+}
+async function openArts(i,face="front",search=true){
+  artIndex=i; artFace=face; artOffset=0; bestOption=null;
+  $("query").value="";$("art-upload").value="";$("official-confirm").checked=false;
+  const c=current.entries.find(x=>x.index===i);
+  $("art-title").textContent=(face==="back"?(c.back_name||c.name)+" · Reverso":c.name+" · Anverso");
+  $("official-confirm-wrap").hidden=!c.requires_back;
+  $("original-reference").textContent="Referencia original: "+(face==="back"?(c.back_name||c.name):c.name);
+  $("lookup-name").value=face==="back"?(c.back_search_name||c.back_name||c.name):(c.search_name||c.name);
+  const custom=current.kind==="custom_tokens";
+  const localToken=c.token&&(face==="front"?c.name:c.back_name||"").toLowerCase().startsWith("custom:");
+  const locked=custom||localToken||(c.requires_back&&face==="back");
+  $("custom-edit-back").hidden=!(custom&&face==="back");
+  $("lookup-editor").hidden=locked;
+  $("art-refresh").hidden=locked;
+  $("art-best").hidden=locked;
+  $("art-search").hidden=locked;
+  $("arts").replaceChildren();$("more").hidden=true;
+  $("art-status").textContent=c.requires_back?"Conserva las dos caras oficiales de la misma edición. Si falta una, puedes subirla manualmente.": "Puedes buscar versiones o subir una imagen propia.";
+  if(custom||localToken)$("art-status").textContent="Sube una imagen propia. No se consultarán servicios externos.";
+  $("art-dialog").showModal();
+  await showSharedArts();
+  if(search&&!locked)await arts(false);
+}
+async function showSharedArts(){
+  $("shared-art-section").hidden=true;$("shared-arts").replaceChildren();
+  if(!multiuser||current.kind==="custom_tokens")return;
+  const records=await api("/api/projects/"+current.id+"/shared-arts/"+artIndex+"?face="+artFace);
+  if(!records.length)return;
+  $("shared-art-section").hidden=false;
+  for(const a of records){
+    const box=el("div",undefined,"card"),img=el("img");
+    img.loading="lazy";img.alt=a.label;img.src=a.image_url;
+    const label=el("small",(a.source?a.source+" · ":"")+a.label+" · "+a.dpi+" DPI · "+languageLabel(a.language_status)+(a.pair?" · dos caras oficiales":""));
+    const button=el("button","Usar arte compartido");
+    button.onclick=()=>run(async()=>{await changeCard(artIndex,{shared_art:a.id,face:artFace});$("art-dialog").close();},"Seleccionando arte guardado…");
+    box.append(img,label,button);$("shared-arts").append(box);
+  }
+}
+async function arts(append,fresh=false){
+  if(!append){artOffset=0;bestOption=null;$("arts").replaceChildren();}
+  $("art-status").textContent="Consultando MPC Autofill y Scryfall…";
+  const r=await api("/api/projects/"+current.id+"/arts/"+artIndex+"?q="+encodeURIComponent($("query").value)+"&offset="+artOffset+"&face="+artFace+"&fresh="+(fresh?"1":"0"));
+  if(!append)bestOption=r.options[0]||null;
+  $("art-status").textContent=r.total?r.total+" versiones · sin idiomas no ingleses conocidos · estilo preferido primero":"Sin resultados. Prueba otro nombre de búsqueda, usa el nombre sin edición o sube la imagen manualmente.";
+  for(const a of r.options){
+    const box=el("div",undefined,"card"),img=el("img");img.loading="lazy";img.alt=a.label;img.referrerPolicy="no-referrer";
+    if(/^https:\/\//.test(a.image_url))img.src=a.image_url;
+    const b=el("button","Usar arte");b.onclick=()=>run(async()=>{await changeCard(artIndex,{art:a.value,face:artFace});$("art-dialog").close();},"Descargando arte…");
+    box.append(img,el("small",a.label),el("small",languageLabel(a.language_status)),b);
+    const c=current.entries.find(x=>x.index===artIndex);
+    if(artFace==="front"&&!c.token&&!c.requires_back){const style=el("button","Preferir este estilo","secondary");style.onclick=()=>run(async()=>{await api("/api/projects/"+current.id+"/art-style/"+artIndex,{art:a.value,face:artFace});await refresh();await arts(false);},"Guardando estilo para nuevas cartas…");box.append(style);}
+    $("arts").append(box);
+  }
+  artOffset+=r.options.length;$("more").hidden=artOffset>=r.total;
+}
+async function scanProjects(ids,fresh,best,scope=null){
+  stopScan=false;
+  $("scan-stop").hidden=false;$("scan-progress").hidden=false;
+  const groups=[];
+  for(const id of ids){const p=await api("/api/projects/"+id);const allowed=scope===null?null:new Set(scope[id]||[]);if(p.kind!=="custom_tokens")groups.push([id,p.name,p.entries.filter(c=>!c.excluded&&(allowed===null||allowed.has(c.index)))]);}
+  const total=groups.reduce((sum,g)=>sum+g[2].length,0);
+  const bar=$("scan-progress");bar.max=Math.max(1,total);bar.value=0;
+  let done=0,errors=0,reset=fresh;
+  try{
+    outer: for(const [id,name,entries] of groups){
+      for(let i=0;i<entries.length;i+=24){
+        if(stopScan)break outer;
+        const batch=entries.slice(i,i+24);
+        $("scan-status").textContent=done+"/"+total+" · "+name+" · buscando "+batch.length+" referencias en paralelo";
+        try{
+          const r=await api("/api/projects/"+id+"/scan-batch",{indexes:batch.map(c=>c.index),fresh,best,reset});
+          reset=false;
+          errors+=r.errors.length;
+          for(const error of r.errors)console.warn(error);
+        }catch(e){errors+=batch.length;console.warn(name,e);}
+        done+=batch.length;bar.value=done;
+      }
+    }
+  }finally{
+    $("scan-stop").hidden=true;
+    $("scan-status").textContent=(stopScan?"Búsqueda detenida":"Búsqueda terminada")+" · "+done+"/"+total+" referencias"+(errors?" · "+errors+" errores":"");
+    imageRevision++;invalidate();await refresh();
+    if(current){current=await api("/api/projects/"+current.id);await drawDetail();}
+  }
+}
+
+$("review-languages").onclick=()=>run(async()=>{
+  if(!current||current.kind!=="deck")return;
+  const id=current.id, entries=current.entries.filter(c=>!c.excluded);
+  let done=0, errors=0;
+  stopScan=false;$("scan-stop").hidden=false;
+  const bar=$("scan-progress");bar.hidden=false;bar.max=Math.max(1,entries.length);bar.value=0;
+  try{
+    for(let i=0;i<entries.length;i+=24){
+      if(stopScan)break;
+      const batch=entries.slice(i,i+24);
+      $("scan-status").textContent=done+"/"+entries.length+" · revisando metadatos de idioma";
+      try{await api("/api/projects/"+id+"/review-languages",{indexes:batch.map(c=>c.index)});}catch(e){errors++;console.warn(e);}
+      done+=batch.length;bar.value=done;
+    }
+  }finally{
+    $("scan-stop").hidden=true;
+    current=await api("/api/projects/"+id);
+    const flagged=current.entries.filter(c=>!c.excluded&&[c.language_status,c.back_language_status].some(s=>s==="foreign"||s==="textless")).length;
+    $("scan-status").textContent=(stopScan?"Revisión detenida":"Revisión terminada")+" · "+done+"/"+entries.length+" · "+flagged+" referencias señaladas"+(errors?" · "+errors+" lotes con error":"")+". No se cambiaron imágenes.";
+    $("quality-filter").value="language";await drawDetail();
+  }
+},"Revisando idiomas sin cambiar imágenes…");
+
+let removeId=null;
+$("remove-project").onclick=()=>{
+  if(!current||busy)return;
+  removeId=current.id;
+  $("remove-message").textContent="¿Eliminar «"+current.name+"»?";
+  $("remove-dialog").showModal();
+};
+$("cancel-remove").onclick=()=>$("remove-dialog").close();
+$("confirm-remove").onclick=()=>run(async()=>{
+  const id=removeId;
+  await api("/api/projects/"+id+"/remove",{confirm:true});
+  selected.delete(id);current=null;invalidate();
+  $("remove-dialog").close();$("detail").hidden=true;$("empty").hidden=false;
+  await refresh();
+  if(projects.length)await openProject(projects[0].id);
+},"Eliminando proyecto…");
+$("new-custom").onclick=()=>{$("new-custom-name").value="";$("new-custom-dialog").showModal();$("new-custom-name").focus();};
+$("close-custom").onclick=()=>$("new-custom-dialog").close();
+$("new-custom-form").onsubmit=e=>{e.preventDefault();run(async()=>{
+  const p=await api("/api/custom-project",{name:$("new-custom-name").value});
+  selected.add(p.id);invalidate();await refresh();await openProject(p.id);$("new-custom-dialog").close();
+},"Creando proyecto de tokens…");};
+function previewCustom(input,id){
+  const img=$(id);if(img.dataset.url)URL.revokeObjectURL(img.dataset.url);
+  const f=input.files[0];img.hidden=!f;
+  if(f){img.dataset.url=URL.createObjectURL(f);img.src=img.dataset.url;}
+  else{img.removeAttribute("src");delete img.dataset.url;}
+}
+$("custom-front").onchange=()=>{previewCustom($("custom-front"),"custom-front-preview");if(!$("custom-name").value&&$("custom-front").files[0])$("custom-name").value=$("custom-front").files[0].name.replace(/\.[^.]+$/,"");};
+$("custom-back").onchange=()=>previewCustom($("custom-back"),"custom-back-preview");
+function backMode(){const custom=$("custom-back-mode").value==="custom";$("custom-back-fields").hidden=!custom;$("custom-back").required=custom;}
+$("custom-back-mode").onchange=backMode;
+$("custom-token-form").onsubmit=e=>{e.preventDefault();run(async()=>{
+  const front=$("custom-front").files[0],mode=$("custom-back-mode").value,back=$("custom-back").files[0];
+  if(!front||mode==="custom"&&!back)throw new Error("Selecciona las imágenes necesarias.");
+  await update("/custom-tokens",{name:$("custom-name").value,quantity:Number($("custom-qty").value),back_mode:mode,front:await encodeFile(front),back:mode==="custom"?await encodeFile(back):null});
+  $("custom-token-form").reset();backMode();previewCustom($("custom-front"),"custom-front-preview");previewCustom($("custom-back"),"custom-back-preview");
+},"Guardando token personalizado…");};
+$("custom-same-back").onclick=()=>run(async()=>{await changeCard(artIndex,{back_mode:"same"});$("art-dialog").close();},"Guardando reverso…");
+$("custom-common-back").onclick=()=>run(async()=>{await changeCard(artIndex,{back_mode:"common"});$("art-dialog").close();},"Guardando reverso…");
+$("import").onclick=()=>run(async()=>{
+  const urls=$("urls").value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean);
+  const r=await api("/api/import",{urls,text:$("decktext").value,name:$("name").value,tokens:$("tokens").checked});
+  for(const p of r.projects)selected.add(p.id);
+  invalidate();await refresh();
+  const reused=r.projects.reduce((n,p)=>n+p.reused_entries,0), missing=r.projects.reduce((n,p)=>n+p.unique_missing_faces,0);
+  $("import-report").textContent=r.projects.length?`Banco de imágenes: ${reused} referencias reutilizadas · ${missing} búsquedas de imágenes necesarias.`:"";
+  if(r.projects.length){await openProject(r.projects.at(-1).id);const scope=Object.fromEntries(r.projects.map(p=>[p.id,p.new_indexes]));const ids=r.projects.filter(p=>p.new_indexes.length).map(p=>p.id);if($("scan-import").checked&&ids.length)await scanProjects(ids,false,$("best-import").checked,scope);}
+  if(r.errors.length)throw new Error(r.errors.join("\n"));
+  $("urls").value="";$("decktext").value="";
+},"Importando mazos, fichas e imágenes…");
+$("generate").onclick=()=>run(async()=>{
+  if(!selected.size)throw new Error("Selecciona al menos un mazo.");
+  invalidate();
+  const r=await api("/api/order",{ids:projects.filter(p=>selected.has(p.id)).map(p=>p.id)});
+  const link=$("download");
+  link.href=r.url;link.download="pedido_soriano.pdf";link.hidden=false;
+  // Same-origin attachment: let the browser stream it to disk, not a JS
+  // Blob holding hundreds of MB. Keep the link for blocked auto-downloads.
+  link.click();
+},"Generando PDF para Soriano…");
+$("rename").onclick=()=>run(()=>update("",{name:$("project-name").value}),"Guardando…");
+$("back").onchange=()=>run(()=>update("",{common_back:$("back").value}),"Guardando reverso…");
+$("upload").onchange=()=>run(async()=>{const f=$("upload").files[0];if(f)await update("",{image:await encodeFile(f)});$("upload").value="";},"Guardando reverso…");
+$("retry").onclick=()=>run(()=>update("/retry",{}),"Reintentando imágenes…");
+$("deck-tab").onclick=()=>{showTokens=false;missingOnly=false;drawCards();};
+$("token-tab").onclick=()=>{showTokens=true;missingOnly=false;drawCards();};
+$("missing-tab").onclick=()=>{missingOnly=true;drawCards();};
+$("card-filter").oninput=()=>{if(current)drawCards();};
+$("quality-filter").onchange=()=>{if(current)drawCards();};
+$("scan-all").onclick=()=>run(()=>scanProjects([current.id],true,false),"Buscando todas las versiones…");
+$("best-all").onclick=()=>run(()=>scanProjects([current.id],false,true,{[current.id]:current.entries.filter(c=>!c.front).map(c=>c.index)}),"Buscando artes faltantes…");
+$("scan-stop").onclick=()=>{stopScan=true;};
+let styleScope=[];
+async function openStyleReplacement(all){
+  styleScope=all?projects.filter(p=>p.kind!=="custom_tokens").map(p=>p.id):(current&&current.kind!=="custom_tokens"?[current.id]:[]);
+  if(!styleScope.length)throw new Error("No hay mazos para actualizar.");
+  const style=await api("/api/art-style");
+  $("replace-style-scope").textContent=all?"Toda la colección · "+styleScope.length+" mazos":current.name;
+  $("replace-style-description").textContent="Estilo: "+styleLabel(style);
+  $("allow-similar").checked=false;
+  $("replace-style-dialog").showModal();
+}
+$("replace-library").onclick=()=>run(()=>openStyleReplacement(true),"Preparando sustitución…");
+$("replace-project").onclick=()=>run(()=>openStyleReplacement(false),"Preparando sustitución…");
+$("cancel-style").onclick=()=>$("replace-style-dialog").close();
+$("confirm-style").onclick=()=>run(async()=>{
+  const similar=$("allow-similar").checked, ids=[...styleScope];
+  $("replace-style-dialog").close();
+  if(!current||current.kind==="custom_tokens")await openProject(ids[0]);
+  const groups=[],seen=new Set();
+  for(const id of ids){
+    const p=await api("/api/projects/"+id);
+    const entries=p.entries.filter(c=>{
+      if(c.token||c.excluded||c.requires_back||c.back_name||!c.front||(c.art||"").startsWith("file:"))return false;
+      const key=c.bank_key;
+      if(!multiuser&&seen.has(key))return false;
+      seen.add(key);return true;
+    });
+    groups.push([id,p.name,entries]);
+  }
+  const total=groups.reduce((n,g)=>n+g[2].length,0), counts={replaced:0,unchanged:0,no_match:0,failed:0,skipped:0};
+  const bar=$("scan-progress");bar.hidden=false;bar.max=Math.max(1,total);bar.value=0;
+  stopScan=false;$("scan-stop").hidden=false;
+  let done=0;
+  try{
+    outer:for(const [id,name,entries] of groups){
+      for(let i=0;i<entries.length;i+=24){
+        if(stopScan)break outer;
+        const batch=entries.slice(i,i+24);
+        $("scan-status").textContent=done+"/"+total+" · "+name+" · aplicando estilo preferido";
+        try{
+          const r=await api("/api/projects/"+id+"/replace-style",{indexes:batch.map(c=>c.index),confirm:true,allow_similar:similar});
+          for(const k of Object.keys(counts))counts[k]+=r[k]||0;
+          for(const error of r.errors)console.warn(error);
+        }catch(e){counts.failed+=batch.length;console.warn(e);}
+        done+=batch.length;bar.value=done;
+      }
+    }
+  }finally{
+    $("scan-stop").hidden=true;
+    $("scan-status").textContent=(stopScan?"Sustitución detenida":"Sustitución terminada")+" · "+done+"/"+total+" · "+counts.replaced+" sustituidas · "+counts.unchanged+" ya coinciden · "+counts.no_match+" sin coincidencia · "+counts.failed+" fallidas · "+counts.skipped+" omitidas";
+    imageRevision++;invalidate();await refresh();
+    if(current){current=await api("/api/projects/"+current.id);await drawDetail();}
+  }
+},"Aplicando estilo a imágenes existentes…");
+
+function openTokenList(removeKey=null){
+  if(busy||!current||current.kind!=="deck")return;
+  $("token-list-text").value=current.token_list.filter(t=>t.key!==removeKey).map(t=>t.quantity+" "+t.name).join("\n");
+  $("token-list-status").textContent=removeKey?"Ficha quitada de la lista. Guarda para volver a combinar todas las caras.":"";
+  $("token-list-dialog").showModal();
+}
+$("edit-token-list").onclick=()=>openTokenList();
+$("cancel-token-list").onclick=()=>$("token-list-dialog").close();
+$("save-token-list").onclick=()=>{
+  const text=$("token-list-text").value;
+  if(!text.trim()&&!confirm("¿Quitar todas las fichas de este mazo? Las imágenes se conservan."))return;
+  run(async()=>{
+    $("token-list-status").textContent="Resolviendo fichas y combinando caras…";
+    try{
+      await update("/token-list",{text,confirm:true});
+      $("token-list-dialog").close();
+      $("scan-status").textContent="Lista de fichas actualizada · "+current.tokens+" cartas de doble cara";
+    }catch(e){$("token-list-status").textContent=e.message;throw e;}
+  },"Guardando lista de fichas…");
+};
+$("reduce-tokens").onclick=()=>{if(confirm("¿Reducir las cantidades de fichas reconocidas según los generadores del mazo? Se conservan las imágenes, los reversos y las fichas excluidas."))run(()=>update("/reduce-tokens",{confirm:true}),"Calculando cantidades de fichas…");};
+$("token-form").onsubmit=e=>{e.preventDefault();run(async()=>{await update("/tokens",{name:$("token-name").value,back:$("token-back").value,quantity:Number($("token-qty").value)});$("token-form").reset();},"Añadiendo ficha…");};
+$("close-art").onclick=()=>$("art-dialog").close();
+async function saveLookup(value){
+  const c=current.entries.find(x=>x.index===artIndex);
+  if(!c)throw new Error("Carta no encontrada.");
+  if(artFace==="back"&&c.requires_back)throw new Error("Busca las dos caras oficiales desde el anverso.");
+  const field=artFace==="back"?"back_search_name":"search_name";
+  await changeCard(artIndex,{[field]:value});
+  const updated=current.entries.find(x=>x.index===artIndex);
+  $("lookup-name").value=artFace==="back"?(updated.back_search_name||updated.back_name):(updated.search_name||updated.name);
+  $("query").value="";
+  await arts(false,true);
+}
+$("lookup-form").onsubmit=e=>{e.preventDefault();run(()=>saveLookup($("lookup-name").value),"Buscando por nombre alternativo…");};
+$("lookup-clean").onclick=()=>run(()=>{const c=current.entries.find(x=>x.index===artIndex);return saveLookup(artFace==="back"?c.back_clean_name:c.clean_name);},"Buscando nombre sin edición…");
+$("lookup-reset").onclick=()=>run(()=>saveLookup(null),"Restaurando búsqueda original…");
+$("art-search").onsubmit=e=>{e.preventDefault();run(()=>arts(false),"Buscando artes…");};
+$("more").onclick=()=>run(()=>arts(true),"Buscando más artes…");
+$("art-refresh").onclick=()=>run(()=>arts(false,true),"Buscando desde cero…");
+$("art-best").onclick=()=>run(async()=>{$("query").value="";await arts(false);},"Mostrando estilo preferido…");
+$("save-art-upload").onclick=()=>run(async()=>{const f=$("art-upload").files[0];if(!f)throw new Error("Selecciona una imagen.");if(f){await changeCard(artIndex,{image:await encodeFile(f),face:artFace,confirm_official:$("official-confirm").checked});$("art-dialog").close();}},"Guardando imagen…");
+$("edit-preference").onclick=()=>run(async()=>{
+  const style=await api("/api/art-style");$("style-frame").value=style.frame;$("style-source").value=style.source;$("style-keywords").value=style.keywords||"";
+  $("style-preference-dialog").showModal();
+},"Cargando estilo…");
+$("cancel-preference").onclick=()=>$("style-preference-dialog").close();
+$("style-preference-form").onsubmit=e=>{e.preventDefault();run(async()=>{
+  await api("/api/art-style",{source:$("style-source").value,frame:$("style-frame").value,keywords:$("style-keywords").value});
+  await refresh();$("style-preference-dialog").close();
+},"Guardando estilo…");};
+$("logout").onclick=()=>run(async()=>{await api("/api/logout",{});window.location.replace("/");},"Cerrando sesión…");
+run(async()=>{
+  const me=await api("/api/me");multiuser=me.multiuser;
+  $("account-name").hidden=!multiuser;$("account-name").textContent="Usuario: "+me.username;$("logout").hidden=!multiuser;
+  await refresh();if(projects.length){selected.add(projects[0].id);await openProject(projects[0].id);}
+},"Cargando proyectos…");

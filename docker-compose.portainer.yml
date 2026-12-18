@@ -1,0 +1,18 @@
+# Docker Standalone / Portainer Git stack. One server replica per data directory.
+services:
+  web:
+    image: proxyforge-server:local
+    build:
+      context: .
+    restart: unless-stopped
+    ports:
+      - "${PROXYFORGE_BIND_IP:-127.0.0.1}:8501:8501"
+    environment:
+      PROXYFORGE_MULTIUSER: "1"
+      PROXYFORGE_SECURE_COOKIE: "${PROXYFORGE_SECURE_COOKIE:-1}"
+      PROXYFORGE_WORKERS: "${PROXYFORGE_WORKERS:-12}"
+      PROXYFORGE_PDF_WORKERS: "${PROXYFORGE_PDF_WORKERS:-4}"
+    volumes:
+      - "${PROXYFORGE_DATA_DIR:-/opt/proxyforge}/input:/app/input"
+      - "${PROXYFORGE_DATA_DIR:-/opt/proxyforge}/output:/app/output"
+      - "${PROXYFORGE_DATA_DIR:-/opt/proxyforge}/data:/app/data"

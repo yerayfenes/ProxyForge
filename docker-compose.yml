@@ -1,38 +1,16 @@
 services:
-  tcg-downloader:
-    build: .
-    container_name: tcg-downloader
-    tty: true
-    stdin_open: true
-    volumes:
-      - ./input:/app/input
-      - ./output:/app/output
-      - ./data:/app/data
-      - ./src:/app/src
-
-  # Streamlit web UI with card preview: docker compose up web -> http://localhost:8501
   web:
     build: .
-    profiles: ["web"]
-    container_name: tcg-downloader-web
     ports:
-      - "8501:8501"
+      - "127.0.0.1:8501:8501"
     environment:
-      - PROXYFORGE_OUTPUT_DIR=/app/output
+      PROXYFORGE_WORKERS: "${PROXYFORGE_WORKERS:-12}"
+      PROXYFORGE_PDF_WORKERS: "${PROXYFORGE_PDF_WORKERS:-4}"
     volumes:
       - ./input:/app/input
       - ./output:/app/output
       - ./data:/app/data
-      - ./src:/app/src
-    entrypoint: ["streamlit", "run", "src/app.py", "--server.address=0.0.0.0", "--server.port=8501", "--server.headless=true"]
-
-  # Test suite (offline). Only runs on demand: docker compose run --rm tests
   tests:
     build: .
     profiles: ["test"]
-    volumes:
-      - ./src:/app/src
-      - ./tests:/app/tests
-      - ./pytest.ini:/app/pytest.ini
-      - ./requirements-dev.txt:/app/requirements-dev.txt
-    entrypoint: ["sh", "-c", "pip install -q --root-user-action=ignore -r requirements-dev.txt && python -m pytest \"$@\"", "--"]
+    command: ["python", "-m", "pytest"]

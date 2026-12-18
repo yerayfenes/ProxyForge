@@ -20,6 +20,8 @@ Image encoding (lossless with respect to the downloaded file):
 from __future__ import annotations
 
 import io
+import os
+import tempfile
 import struct
 import zlib
 from pathlib import Path
@@ -77,7 +79,16 @@ class ToneAdjustment(NamedTuple):
 class PdfWriter:
     """Accumulate pages and images, then write a PDF 1.4 file."""
 
-    def __init__(self) -> None:
+    def __init__(self, square_corners: bool = False, stream_path: Path | None = None) -> None:
+        self.square_corners = square_corners
+        self._stream_path = stream_path
+        self._out = None
+        self._temporary = None
+        self._offsets = {}
+        if stream_path is not None:
+            self._out = tempfile.NamedTemporaryFile(mode="wb", dir=stream_path.parent, prefix=".pdf-", suffix=".tmp", delete=False)
+            self._temporary = Path(self._out.name)
+            self._out.write(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
         # Object 1 is the catalog and object 2 the page tree (written on save).
         self._objects: list[bytes] = [b"", b""]
         self._page_refs: list[int] = []
@@ -109,10 +120,37 @@ class PdfWriter:
         """
         key = (str(path), size, tone)
         if key not in self._image_names:
+            self.add_prepared_image(path, _image_object(path, size, tone, self.square_corners), size, tone)
+        return self._image_names[key]
+
+    def add_prepared_image(self, path, body, size=None, tone=None):
+        """Register a pre-encoded XObject on the single writer thread."""
+        key = (str(path), size, tone)
+        if key not in self._image_names:
             name = f"Im{len(self._image_names) + 1}"
-            self._image_refs[name] = self._add_object(_image_object(path, size, tone))
+            self._image_refs[name] = self._add_object(body)
             self._image_names[key] = name
         return self._image_names[key]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def close(self):
+        if self._out is not None:
+            self._out.close()
+            self._out = None
+        if self._temporary is not None:
+            self._temporary.unlink(missing_ok=True)
+            self._temporary = None
+
+    def _write_object(self, number, body):
+        self._offsets[number] = self._out.tell()
+        self._out.write(f"{number} 0 obj\n".encode("ascii"))
+        self._out.write(body)
+        self._out.write(b"\nendobj\n")
 
     def add_page(self, width_pt: float, height_pt: float, content: str) -> None:
         """Append a page whose content stream is ``content`` (PDF operators)."""
@@ -142,6 +180,19 @@ class PdfWriter:
         self._objects[1] = (
             f"<< /Type /Pages /Kids [{kids}] /Count {len(self._page_refs)} >>".encode("ascii")
         )
+        if self._out is not None:
+            if path != self._stream_path:
+                raise ValueError("Streaming PDF destination cannot change.")
+            # PDF object order is independent of its object numbers. Write
+            # catalog/page tree last, then a numeric cross-reference table.
+            self._write_object(1, self._objects[0])
+            self._write_object(2, self._objects[1])
+            self._write_xref(self._out, [self._offsets[n] for n in range(1, len(self._objects)+1)])
+            self._out.close()
+            self._out = None
+            os.replace(self._temporary, path)
+            self._temporary = None
+            return
         with open(path, "wb") as out:
             out.write(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
             offsets: list[int] = []
@@ -150,19 +201,27 @@ class PdfWriter:
                 out.write(f"{number} 0 obj\n".encode("ascii"))
                 out.write(body)
                 out.write(b"\nendobj\n")
-            xref_offset = out.tell()
-            out.write(f"xref\n0 {len(self._objects) + 1}\n".encode("ascii"))
-            out.write(b"0000000000 65535 f \n")
-            for offset in offsets:
-                out.write(f"{offset:010d} 00000 n \n".encode("ascii"))
-            out.write(
-                f"trailer\n<< /Size {len(self._objects) + 1} /Root 1 0 R >>\n"
-                f"startxref\n{xref_offset}\n%%EOF\n".encode("ascii")
-            )
+            self._write_xref(out, offsets)
+
+    def _write_xref(self, out, offsets):
+        xref_offset = out.tell()
+        out.write(f"xref\n0 {len(self._objects) + 1}\n".encode("ascii"))
+        out.write(b"0000000000 65535 f \n")
+        for offset in offsets:
+            out.write(f"{offset:010d} 00000 n \n".encode("ascii"))
+        out.write(
+            f"trailer\n<< /Size {len(self._objects) + 1} /Root 1 0 R >>\n"
+            f"startxref\n{xref_offset}\n%%EOF\n".encode("ascii")
+        )
 
     def _add_object(self, body: bytes) -> int:
-        self._objects.append(body)
-        return len(self._objects)
+        number = len(self._objects) + 1
+        if self._out is not None:
+            self._write_object(number, body)
+            self._objects.append(b"")
+        else:
+            self._objects.append(body)
+        return number
 
 
 # ----------------------------------------------------------------------
@@ -206,6 +265,7 @@ def _image_object(
     path: Path,
     size: tuple[int, int] | None,
     tone: ToneAdjustment | None = None,
+    square_corners: bool = False,
 ) -> bytes:
     """Image XObject for ``path``, reusing the file's own compressed data.
 
@@ -213,25 +273,124 @@ def _image_object(
     lossless PNG at source size, JPEG when resampled.
     """
     with Image.open(path) as src:
-        src.load()
-        resample = size is not None and src.size != size
-        if tone is not None and not resample:
-            return _png_image_object(tone.apply(src))
-        if resample:
-            # Resampled drafts favor size: high-quality JPEG, no chroma subsampling.
-            image = src.convert("RGB").resize(size, Image.LANCZOS)
-            if tone is not None:
-                image = tone.apply(image)
-            buffer = io.BytesIO()
-            image.save(buffer, "JPEG", quality=RESAMPLED_JPEG_QUALITY, subsampling=0)
-            return _jpeg_image_object(buffer.getvalue(), size, "RGB")
-        if src.format == "JPEG" and src.mode in ("RGB", "L"):
-            return _jpeg_image_object(Path(path).read_bytes(), src.size, src.mode)
-        if src.format == "PNG":
-            png = Path(path).read_bytes()
-            if _is_plain_rgb8_png(png):
-                return _png_image_object(src, png)
-        return _png_image_object(src.convert("RGB"))
+        return _image_object_from_source(path, src, size, tone, square_corners)
+
+
+def _image_object_from_source(path, src, size, tone=None, square_corners=False):
+    """Reuse the already decoded source during parallel print preparation."""
+    src.load()
+    if square_corners:
+        if "A" in src.getbands() or "transparency" in src.info:
+            src = _square_alpha_corners(src)
+        else:
+            corrected = _square_white_corners(src)
+            if corrected is not None:
+                src = corrected
+    resample = size is not None and src.size != size
+    if tone is not None and not resample:
+        return _png_image_object(tone.apply(src))
+    if resample:
+        # Resampled drafts favor size: high-quality JPEG, no chroma subsampling.
+        image = src.convert("RGB").resize(size, Image.LANCZOS)
+        if tone is not None:
+            image = tone.apply(image)
+        buffer = io.BytesIO()
+        image.save(buffer, "JPEG", quality=RESAMPLED_JPEG_QUALITY, subsampling=0)
+        return _jpeg_image_object(buffer.getvalue(), size, "RGB")
+    if src.format == "JPEG" and src.mode in ("RGB", "L"):
+        return _jpeg_image_object(Path(path).read_bytes(), src.size, src.mode)
+    if src.format == "PNG":
+        png = Path(path).read_bytes()
+        if _is_plain_rgb8_png(png):
+            return _png_image_object(src, png)
+    return _png_image_object(src.convert("RGB"))
+
+
+def _square_alpha_corners(source: Image.Image) -> Image.Image:
+    """Replace transparent rounded corners with the nearby printed border.
+
+    Keep all opaque pixels untouched; extend the edge color into transparent
+    pixels at the original pixel dimensions. No rounding mask is applied.
+    """
+    rgba = source.convert("RGBA")
+    alpha = rgba.getchannel("A")
+    if alpha.getextrema() == (255, 255):
+        return rgba.convert("RGB")
+    rgb = rgba.convert("RGB")
+    width, height = rgba.size
+    pixels = rgba.load()
+    result = rgb.copy()
+    out = result.load()
+    # Scan only rows containing transparency; copy the nearest opaque
+    # edge pixel on each side so different border colors are retained.
+    for y in range(height):
+        row = alpha.crop((0, y, width, y + 1))
+        if row.getextrema() == (255, 255):
+            continue
+        left = next((x for x in range(width) if pixels[x, y][3] == 255), None)
+        right = next((x for x in range(width - 1, -1, -1) if pixels[x, y][3] == 255), None)
+        if left is None or right is None:
+            # Entire transparent row: use the nearest nonempty row.
+            nearby = next((r for d in range(1, height) for r in (y-d, y+d)
+                           if 0 <= r < height and alpha.crop((0, r, width, r+1)).getextrema()[1] == 255), None)
+            if nearby is None:
+                continue
+            for x in range(width):
+                out[x, y] = rgb.getpixel((x, nearby))
+            continue
+        for x in range(width):
+            if pixels[x, y][3] < 255:
+                out[x, y] = rgb.getpixel((left if x < width / 2 else right, y))
+    return result
+
+
+def _square_white_corners(source: Image.Image) -> Image.Image | None:
+    """Conservatively repair opaque white cutouts against a dark card frame.
+
+    Only small, corner-connected near-white regions fully contained within
+    a 4% patch and surrounded by a dark border qualify. Leave ambiguous
+    white/borderless artwork and already-square scans alone.
+    """
+    # Most source cards already have square dark RGB corners. Avoid a full
+    # RGB copy until a corner actually needs repair.
+    rgb = source if source.mode == "RGB" else source.convert("RGB")
+    w, h = rgb.size
+    radius = max(2, round(min(w, h) * 0.04))
+    if min(w, h) < 20:
+        return None
+    changed = False
+    for flip_x, flip_y in ((False, False), (True, False), (False, True), (True, True)):
+        def point(x, y):
+            return (w - 1 - x if flip_x else x, h - 1 - y if flip_y else y)
+        def pixel(x, y):
+            return rgb.getpixel(point(x, y))
+        def white(value):
+            return min(value) >= 220 and max(value) - min(value) <= 35
+        if not white(pixel(0, 0)):
+            continue
+        border = [pixel(radius, 0), pixel(0, radius), pixel(radius, radius)]
+        if not all(max(c) < 100 for c in border):
+            continue
+        todo, region = [(0, 0)], set()
+        escaped = False
+        while todo:
+            x, y = todo.pop()
+            if (x, y) in region or not white(pixel(x, y)):
+                continue
+            region.add((x, y))
+            if x == radius or y == radius:
+                escaped = True
+                break
+            todo.extend((nx, ny) for nx, ny in ((x+1,y),(x-1,y),(x,y+1),(x,y-1))
+                        if 0 <= nx <= radius and 0 <= ny <= radius)
+        if escaped or len(region) < 3:
+            continue
+        if not changed and rgb is source:
+            rgb = source.copy()
+        for x, y in region:
+            rgb.putpixel(point(x, y), border[0] if x >= y else border[1])
+        changed = True
+    return rgb if changed else None
 
 
 def _jpeg_image_object(data: bytes, size: tuple[int, int], mode: str) -> bytes:

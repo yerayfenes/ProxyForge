@@ -1,7 +1,7 @@
-.ruff_cache
-.venv
-**__pycache__/
+.ruff_cache/
+.venv/
+**/__pycache__/
+.pytest_cache/
 /output/
 /input/
-!input\my_awesome_deck.txt
 /data/

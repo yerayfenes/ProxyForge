@@ -16,8 +16,9 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from src.archidekt import import_archidekt
 from src.exporter import Exporter
-from src.parser import parse_deck_file
+from src.parser import parse_deck_file, parse_deck_text
 from src.pdf import ToneAdjustment
 from src.strategies.base import TCGStrategy
 from src.strategies.local import LocalStrategy
@@ -38,12 +39,15 @@ def _build_parser() -> argparse.ArgumentParser:
             "(63x88 mm cards with gutter, bleed and crop marks)."
         ),
     )
-    parser.add_argument(
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument(
         "--input",
         "-i",
-        required=True,
         help="Path to the standard .txt deck file. The base file name dictates the output subfolder.",
     )
+    source.add_argument("--archidekt", help="Public Archidekt deck URL or numeric ID.")
+    parser.add_argument("--preserve-foil", action="store_true", help="Keep Archidekt foil markers.")
+    parser.add_argument("--soriano", action="store_true", help="A4 duplex PDF for Soriano, 2 mm bleed and 5 mm gutter.")
     parser.add_argument(
         "--output",
         "-o",
@@ -210,7 +214,15 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     try:
-        deck_name, cards = parse_deck_file(args.input)
+        if args.archidekt:
+            if args.tcg != "mtg":
+                raise ValueError("Archidekt import requires --tcg mtg.")
+            deck_name, text = import_archidekt(args.archidekt, args.preserve_foil)
+            # Do not let a remote deck name escape the output directory.
+            deck_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in deck_name).strip("_") or "archidekt"
+            cards = parse_deck_text(text)
+        else:
+            deck_name, cards = parse_deck_file(args.input)
     except (OSError, ValueError) as exc:
         logger.error("Failed to parse deck file '%s': %s", args.input, exc)
         return 2
@@ -249,6 +261,7 @@ def main(argv: list[str] | None = None) -> int:
         foil_tone=_foil_tone(args),
         default_back=card_back,
         merge_faces=args.merge_faces,
+        soriano=args.soriano,
         # Cards under a '[lorcana]' / '[local]' ... section use that game.
         strategy_factory=lambda tcg: _make_strategy(
             tcg, args.local_dir, args.mpc_url, args.lang
