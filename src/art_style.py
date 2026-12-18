@@ -30,7 +30,10 @@ def language_status(language="", text=""):
 
 
 def option_language(option):
-    return language_status(option.language, " ".join((option.label, option.keywords)))
+    text = " ".join((option.label, option.keywords))
+    if option.source:
+        text = re.sub(re.escape(option.source), "", text, flags=re.I)
+    return language_status(option.language, text)
 
 
 def readable_option(option):
