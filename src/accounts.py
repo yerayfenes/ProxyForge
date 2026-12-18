@@ -11,7 +11,7 @@ import secrets
 import sqlite3
 import time
 from pathlib import Path
-from http.cookies import SimpleCookie
+from http.cookies import SimpleCookie, CookieError
 
 USERNAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
 ITERATIONS = 600_000
@@ -104,7 +104,7 @@ class Accounts:
             cookies = SimpleCookie(header or "")
             value = cookies["proxyforge_session"].value
             return value if re.fullmatch(r"[A-Za-z0-9_-]{43}", value) else None
-        except (KeyError, ValueError):
+        except (KeyError, ValueError, CookieError):
             return None
 
     def user(self, token):
