@@ -268,6 +268,17 @@ class MTGStrategy(TCGStrategy):
                             canonical = f"{value['name']} ({edition}) {number}"
                             self._card_cache[(_normalize(canonical), f"{edition}:{number}")] = value
 
+    def allow_english_art(self, name, art):
+        """Check language before even a cached download may be reused."""
+        if self.language or (art or "").startswith("file:"):
+            return True
+        identifier = _mpc_identifier(art)
+        if identifier:
+            card = self._mpc_card(identifier)
+            return card is None or self._mpc_readable(card)
+        data = self._resolve_card(name, _effective_art(name, _scryfall_art(art)))
+        return data is None or _official_readable(data)
+
     def has_exact_art(self, art):
         identifier = _mpc_identifier(art)
         if identifier is None:
