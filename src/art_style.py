@@ -15,6 +15,8 @@ def style_rank(option, preference):
     full = bool(FULL_ART.search(text))
     match_frame = (preference.get("frame") == "any" or
                    (full if preference.get("frame") == "full-art" else not full))
+    keywords = preference.get("keywords", "").casefold().split()
+    match_frame = match_frame and all(word in text.casefold() for word in keywords)
     dpi = re.search(r"(\d+)\s*DPI", option.label, re.I)
     return (not bool(PLACEHOLDER.search(text)), not bool(FOREIGN.search(text)),
             match_frame, same_source, int(dpi[1]) if dpi else 0)
@@ -39,4 +41,10 @@ def validate_style(data):
         raise ValueError("Autor no válido.")
     if frame not in ("any", "full-art", "standard"):
         raise ValueError("Marco no válido.")
-    return {"source": source.strip(), "frame": frame}
+    keywords = data.get("keywords", "")
+    if not isinstance(keywords, str) or len(keywords) > 160 or any(ord(c) < 32 for c in keywords):
+        raise ValueError("Etiquetas no válidas.")
+    result = {"source": source.strip(), "frame": frame}
+    if keywords.strip():
+        result["keywords"] = keywords.strip()
+    return result
