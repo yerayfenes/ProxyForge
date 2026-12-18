@@ -12,7 +12,7 @@ def style_rank(option, preference):
     text = " ".join((option.label, option.keywords, option.source))
     source = preference.get("source", "").casefold().strip()
     same_source = bool(source and source in (option.source + " " + option.label + " " + option.keywords).casefold())
-    full = bool(FULL_ART.search(text) or re.search(r"\bsilvan(?:mtg)?\b", text, re.I))
+    full = bool(FULL_ART.search(text))
     match_frame = (preference.get("frame") == "any" or
                    (full if preference.get("frame") == "full-art" else not full))
     dpi = re.search(r"(\d+)\s*DPI", option.label, re.I)
@@ -22,7 +22,7 @@ def style_rank(option, preference):
 
 def style_from_option(option):
     text = " ".join((option.label, option.keywords, option.source))
-    full = bool(FULL_ART.search(text) or re.search(r"\bsilvan(?:mtg)?\b", text, re.I))
+    full = bool(FULL_ART.search(text))
     source = option.source
     # Older saved galleries predate the dedicated contributor field. Their
     # MPC label already included source after DPI/file size, before card name.
