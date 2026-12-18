@@ -10,7 +10,7 @@ from uuid import uuid4
 from .image_bank import name_key, card_name, safe_stem, write_png
 from .exporter import estimate_print_dpi
 from .models import ArtOption
-from .art_style import style_rank
+from .art_style import style_rank, option_language
 
 
 class SharedBank:
@@ -58,6 +58,7 @@ class SharedBank:
                         and (Path(record["back_path"]) if record.get("back_path") else None) == back):
                     if option and not record.get("option"):
                         record["option"] = option.model_dump(mode="json")
+                        record["language_status"] = option_language(option)
                         self.save()
                     return record
             target = self.asset(front, name)
@@ -72,11 +73,13 @@ class SharedBank:
                     record["back_path"] = str(reverse)
                 if option:
                     record["option"] = option.model_dump(mode="json")
+                    record["language_status"] = option_language(option)
                 self.records[identifier] = record
                 self.by_key.setdefault(key, []).append(identifier)
                 self.save()
             elif option and not self.records[identifier].get("option"):
                 self.records[identifier]["option"] = option.model_dump(mode="json")
+                self.records[identifier]["language_status"] = option_language(option)
                 self.save()
             return self.records[identifier]
 
