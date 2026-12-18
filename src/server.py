@@ -5,33 +5,62 @@ import argparse
 import json
 import logging
 import mimetypes
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import RLock, BoundedSemaphore
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from .soriano import Soriano
+from .multiuser import UserLibrary
+from .accounts import SESSION_SECONDS
 
 STATIC = Path(__file__).parent / "web"
 MAX_BODY = 40 * 1024 * 1024
 log = logging.getLogger(__name__)
 
 
-def handler_for(app):
+def handler_for(app, secure_cookie=True):
+    multi = isinstance(app, UserLibrary)
     # Concurrent UI image reads; serialize stateful operations and mutations.
     state_lock = RLock()
     preview_slots = BoundedSemaphore(min(8, app.workers))
     class Handler(BaseHTTPRequestHandler):
-        def send_bytes(self, data, kind, status=200):
+        def session_token(self):
+            return app.accounts.cookie_token(self.headers.get("Cookie")) if multi else None
+
+        def authorize(self):
+            if not multi:
+                self.app = app
+                self.username = "local"
+                return True
+            name = app.accounts.user(self.session_token())
+            if not name:
+                self.json({"error": "Inicia sesión."}, 401)
+                return False
+            self.username = name
+            self.app = app.get(name)
+            return True
+
+        def cookie(self, token="", expires=0):
+            value = f"proxyforge_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={expires}"
+            return value + ("; Secure" if secure_cookie else "")
+
+        def send_bytes(self, data, kind, status=200, cookie=None):
             self.send_response(status)
             self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Frame-Options", "DENY")
+            if cookie is not None:
+                self.send_header("Set-Cookie", cookie)
             self.end_headers()
             self.wfile.write(data)
 
-        def json(self, data, status=200):
-            self.send_bytes(json.dumps(data, ensure_ascii=False).encode(), "application/json; charset=utf-8", status)
+        def json(self, data, status=200, cookie=None):
+            self.send_bytes(json.dumps(data, ensure_ascii=False).encode(), "application/json; charset=utf-8", status, cookie)
 
         def file(self, path, download=False):
             if not path.is_file():
@@ -41,6 +70,9 @@ def handler_for(app):
             self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(path.stat().st_size))
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Frame-Options", "DENY")
             if download:
                 self.send_header("Content-Disposition", 'attachment; filename="pedido_soriano.pdf"')
             self.end_headers()
@@ -49,13 +81,22 @@ def handler_for(app):
                     self.wfile.write(chunk)
 
         def preview(self, path, trimmed=False):
-            self.send_bytes(app.previews.jpeg(path, trimmed), "image/jpeg")
+            self.send_bytes(self.app.previews.jpeg(path, trimmed), "image/jpeg")
 
         def do_GET(self):
             path = urlsplit(self.path).path
             parts = path.strip("/").split("/")
-            if path in ("/", "/app.js", "/style.css") or (
-                    len(parts) == 6 and parts[:2] == ["api", "projects"] and parts[3] == "image"):
+            if path in ("/", "/app.js", "/style.css", "/login.js"):
+                if path == "/":
+                    logged_in = not multi or app.accounts.user(self.session_token())
+                    self.file(STATIC / ("index.html" if logged_in else "login.html"))
+                else:
+                    self.file(STATIC / parts[0])
+                return
+            if not self.authorize():
+                return
+            if ((len(parts) == 6 and parts[:2] == ["api", "projects"] and parts[3] == "image")
+                    or parts[:2] in (["api", "shared-art"], ["api", "pdf"])):
                 with preview_slots:
                     self._get()
             else:
@@ -67,28 +108,34 @@ def handler_for(app):
                 url = urlsplit(self.path)
                 parts = url.path.strip("/").split("/")
                 query = parse_qs(url.query)
-                if url.path in ("/", "/app.js", "/style.css"):
-                    self.file(STATIC / ("index.html" if url.path == "/" else parts[0]))
+                if parts == ["api", "me"]:
+                    self.json({"username": self.username, "multiuser": multi})
+                elif multi and len(parts) == 3 and parts[:2] == ["api", "shared-art"]:
+                    record = app.bank.get(parts[2])
+                    self.preview(Path(record["path"]), trimmed=True)
+                elif multi and len(parts) == 5 and parts[:2] == ["api", "projects"] and parts[3] == "shared-arts":
+                    self.json(self.app.public_options(self.app.get(parts[2]), int(parts[4]),
+                              query.get("face", ["front"])[0]))
                 elif parts == ["api", "projects"]:
-                    self.json([app.summary(p) for p in app.store.list()])
+                    self.json([self.app.summary(p) for p in self.app.store.list()])
                 elif parts == ["api", "art-style"]:
-                    self.json(app.art_style)
+                    self.json(self.app.art_style)
                 elif parts == ["api", "backs"]:
-                    self.json(app.backs())
+                    self.json(self.app.backs())
                 elif len(parts) == 3 and parts[:2] == ["api", "projects"]:
-                    self.json(app.detail(app.get(parts[2])))
+                    self.json(self.app.detail(self.app.get(parts[2])))
                 elif len(parts) == 5 and parts[:2] == ["api", "projects"] and parts[3] == "arts":
-                    self.json(app.art_options(app.get(parts[2]), int(parts[4]),
+                    self.json(self.app.art_options(self.app.get(parts[2]), int(parts[4]),
                                               query.get("q", [""])[0], query.get("offset", ["0"])[0],
                                               query.get("face", ["front"])[0], query.get("fresh", ["0"])[0] == "1"))
                 elif len(parts) == 6 and parts[:2] == ["api", "projects"] and parts[3] == "image":
-                    item = app.index(app.get(parts[2]), int(parts[4]))
+                    item = self.app.index(self.app.get(parts[2]), int(parts[4]))
                     if parts[5] not in ("front", "back"):
                         raise ValueError("Cara no válida.")
                     self.preview(item.front_path if parts[5] == "front" else item.back_path,
                                  trimmed=query.get("trim", ["0"])[0] == "1")
                 elif len(parts) == 3 and parts[:2] == ["api", "pdf"]:
-                    self.file(app.order_path(parts[2]), download=True)
+                    self.file(self.app.order_path(parts[2]), download=True)
                 else:
                     self.json({"error": "Ruta no encontrada."}, 404)
             except (ValueError, OSError, IndexError, KeyError) as exc:
@@ -118,72 +165,87 @@ def handler_for(app):
                 if not isinstance(data, dict):
                     raise ValueError("Solicitud no válida.")
                 parts = urlsplit(self.path).path.strip("/").split("/")
-                if parts == ["api", "import"]:
+                if multi and parts == ["api", "login"]:
+                    token = app.accounts.login(data.get("username"), data.get("password"), self.client_address[0])
+                    if not token:
+                        self.json({"error": "Usuario o contraseña incorrectos."}, 401)
+                    else:
+                        self.json({"ok": True}, cookie=self.cookie(token, SESSION_SECONDS))
+                    return
+                if multi and parts == ["api", "logout"]:
+                    app.accounts.logout(self.session_token())
+                    self.json({"ok": True}, cookie=self.cookie())
+                    return
+                if not self.authorize():
+                    return
+                if parts == ["api", "art-style"]:
+                    self.json(self.app.set_style_preference(data))
+                elif parts == ["api", "import"]:
                     results, errors = [], []
                     urls = data.get("urls", [])
                     for url in dict.fromkeys(urls):
                         try:
                             report = {}
-                            project = app.add(url=url, tokens=data.get("tokens", True), report=report)
-                            results.append(dict(app.summary(project), **report))
+                            project = self.app.add(url=url, tokens=data.get("tokens", True), report=report)
+                            results.append(dict(self.app.summary(project), **report))
                         except Exception as exc:
                             errors.append(f"{url}: {exc}")
                     if data.get("text", "").strip():
                         try:
                             report = {}
-                            project = app.add(text=data["text"], name=data.get("name", "mazo"),
+                            project = self.app.add(text=data["text"], name=data.get("name", "mazo"),
                                               tokens=data.get("tokens", True), report=report)
-                            results.append(dict(app.summary(project), **report))
+                            results.append(dict(self.app.summary(project), **report))
                         except Exception as exc:
                             errors.append(str(exc))
                     self.json({"projects": results, "errors": errors})
                 elif parts == ["api", "custom-project"]:
-                    self.json(app.detail(app.create_token_project(data.get("name", ""))), 201)
+                    self.json(self.app.detail(self.app.create_token_project(data.get("name", ""))), 201)
                 elif parts == ["api", "order"]:
-                    path = app.order(data["ids"])
+                    path = self.app.order(data["ids"])
                     self.json({"url": "/api/pdf/" + path.parent.name})
                 elif len(parts) >= 3 and parts[:2] == ["api", "projects"]:
-                    p = app.get(parts[2])
+                    p = self.app.get(parts[2])
                     if len(parts) == 3:
-                        p = app.change(p, data)
+                        p = self.app.change(p, data)
                     elif parts[3:] == ["remove"]:
                         if data.get("confirm") is not True:
                             raise ValueError("Confirma la eliminación del proyecto.")
-                        self.json(app.remove_project(p.id))
+                        self.json(self.app.remove_project(p.id))
                         return
                     elif parts[3:] == ["retry"]:
-                        p = app.retry(p)
+                        p = self.app.retry(p)
                     elif len(parts) == 5 and parts[3] == "art-style":
-                        self.json(app.set_art_style(p, int(parts[4]), data["art"], data.get("face", "front")))
+                        self.json(self.app.set_art_style(p, int(parts[4]), data["art"], data.get("face", "front")))
                         return
                     elif parts[3:] == ["replace-style"]:
                         if data.get("confirm") is not True:
                             raise ValueError("Confirma la sustitución de artes existentes.")
-                        self.json(app.replace_style_batch(p, data["indexes"], allow_similar=data.get("allow_similar") is True))
+                        self.json(self.app.replace_style_batch(p, data["indexes"], allow_similar=data.get("allow_similar") is True))
                         return
                     elif parts[3:] == ["scan-batch"]:
-                        self.json(app.scan_batch(p, data["indexes"], fresh=bool(data.get("fresh")), best=bool(data.get("best")), reset=bool(data.get("reset"))))
+                        self.json(self.app.scan_batch(p, data["indexes"], fresh=bool(data.get("fresh")), best=bool(data.get("best")), reset=bool(data.get("reset"))))
                         return
                     elif len(parts) == 5 and parts[3] == "scan":
-                        p = app.scan_card(p, int(parts[4]), fresh=bool(data.get("fresh")), best=bool(data.get("best")))
+                        p = self.app.scan_card(p, int(parts[4]), fresh=bool(data.get("fresh")), best=bool(data.get("best")))
                     elif parts[3:] == ["custom-tokens"]:
-                        p = app.add_custom_token(p, data)
+                        p = self.app.add_custom_token(p, data)
                     elif parts[3:] == ["reduce-tokens"]:
                         if data.get("confirm") is not True:
                             raise ValueError("Confirma el ajuste de cantidades.")
-                        p = app.reduce_token_reserves(p)
+                        p = self.app.reduce_token_reserves(p)
                     elif parts[3:] == ["token-list"]:
                         if data.get("confirm") is not True:
                             raise ValueError("Confirma el cambio de la lista de fichas.")
-                        p = app.replace_token_list(p, data["text"])
+                        p = self.app.replace_token_list(p, data["text"])
                     elif parts[3:] == ["tokens"]:
-                        p = app.add_token(p, data["name"], data.get("back", ""), data["quantity"])
+                        p = self.app.add_token(p, data["name"], data.get("back", ""), data["quantity"])
                     elif len(parts) == 5 and parts[3] == "cards":
-                        p = app.change_card(p, int(parts[4]), data)
+                        p = self.app.change_card(p, int(parts[4]), data)
                     else:
                         self.json({"error": "Ruta no encontrada."}, 404)
                         return
-                    self.json(app.detail(p))
+                    self.json(self.app.detail(p))
                 else:
                     self.json({"error": "Ruta no encontrada."}, 404)
             except (ValueError, OSError, KeyError, TypeError) as exc:
@@ -201,9 +263,13 @@ def main():
     parser.add_argument("--root", type=Path, default=Path("."))
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
-    app = Soriano(args.root)
+    multi = os.environ.get("PROXYFORGE_MULTIUSER", "0") == "1"
+    app = UserLibrary(args.root) if multi else Soriano(args.root)
+    if multi and not app.accounts.count():
+        log.warning("No accounts configured. Provision with python -m src.accounts add USERNAME")
+    secure_cookie = os.environ.get("PROXYFORGE_SECURE_COOKIE", "1") != "0"
     # Handler serializes mutable state; image requests can overlap.
-    with ThreadingHTTPServer((args.host, args.port), handler_for(app)) as server:
+    with ThreadingHTTPServer((args.host, args.port), handler_for(app, secure_cookie=secure_cookie)) as server:
         print(f"Magic · Soriano: http://localhost:{args.port}", flush=True)
         try:
             server.serve_forever()
