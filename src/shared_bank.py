@@ -1,0 +1,110 @@
+"""Immutable shared artwork variants. Projects only reference chosen assets."""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from threading import RLock
+from uuid import uuid4
+
+from .image_bank import name_key, card_name, safe_stem, write_png
+from .exporter import estimate_print_dpi
+from .models import ArtOption
+from .art_style import style_rank
+
+
+class SharedBank:
+    def __init__(self, directory):
+        self.directory = Path(directory).resolve()
+        self.assets = self.directory / "images"
+        self.assets.mkdir(parents=True, exist_ok=True)
+        self.index = self.directory / "variants.json"
+        self.lock = RLock()
+        self.records = json.loads(self.index.read_text(encoding="utf-8")) if self.index.exists() else {}
+        self.by_key = {}
+        for identifier, record in self.records.items():
+            self.by_key.setdefault(record["key"], []).append(identifier)
+
+    def save(self):
+        temporary = self.index.with_name("." + uuid4().hex + ".tmp")
+        try:
+            temporary.write_text(json.dumps(self.records, ensure_ascii=False, indent=2), encoding="utf-8")
+            temporary.replace(self.index)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def asset(self, source, name):
+        source = Path(source)
+        with source.open("rb") as file:
+            digest = hashlib.file_digest(file, "sha256").hexdigest()
+        # Source digest and readable name; never overwrite another version.
+        target = self.assets / (safe_stem(card_name(name)) + " [" + digest + "].png")
+        if not target.is_file():
+            write_png(source, target)
+        return target
+
+    def add(self, name, token, art, front, back=None, alias=None, option=None, manual=False):
+        key = name_key(name, token)
+        with self.lock:
+            front = Path(front)
+            back = Path(back) if back else None
+            # Reuse an existing record without rehashing an immutable asset.
+            for identifier in self.by_key.get(key, []):
+                record = self.records[identifier]
+                if (record.get("art") == art and record.get("search_name") == alias
+                        and Path(record["path"]) == front
+                        and (Path(record["back_path"]) if record.get("back_path") else None) == back):
+                    return record
+            target = self.asset(front, name)
+            reverse = self.asset(back, name + " - back") if back else None
+            signature = [key, art, alias, target.name, reverse.name if reverse else None]
+            identifier = hashlib.sha256(json.dumps(signature, ensure_ascii=False).encode()).hexdigest()
+            if identifier not in self.records:
+                record = {"id": identifier, "key": key, "name": name, "art": art,
+                          "path": str(target), "search_name": alias, "manual": manual,
+                          "dpi": estimate_print_dpi(target) or 0}
+                if reverse:
+                    record["back_path"] = str(reverse)
+                if option:
+                    record["option"] = option.model_dump(mode="json")
+                self.records[identifier] = record
+                self.by_key.setdefault(key, []).append(identifier)
+                self.save()
+            elif option and not self.records[identifier].get("option"):
+                self.records[identifier]["option"] = option.model_dump(mode="json")
+                self.save()
+            return self.records[identifier]
+
+    @staticmethod
+    def valid(record):
+        return bool(record and Path(record["path"]).is_file() and
+                    (not record.get("back_path") or Path(record["back_path"]).is_file()))
+
+    def variants(self, name, token=False, pair=False, paired=False):
+        key = name_key(name, token)
+        with self.lock:
+            keys = [key]
+            if not token and not paired and " // " not in key:
+                keys.extend(k for k in self.by_key if k.startswith(key + " // "))
+            result = [self.records[i] for k in keys for i in self.by_key.get(k, [])]
+            return [r for r in result if self.valid(r)
+                    and (not pair or r.get("back_path"))
+                    and (not paired or not r.get("back_path"))]
+
+    @staticmethod
+    def option(record):
+        data = record.get("option")
+        if data:
+            return ArtOption.model_validate(data)
+        return ArtOption(value=record.get("art") or "", label=f"Bank · {record.get('dpi', 0)} DPI",
+                         image_url="", keywords="", source="")
+
+    def ranked(self, records, preference):
+        return sorted(records, key=lambda r: (style_rank(self.option(r), preference), r.get("dpi", 0)), reverse=True)
+
+    def get(self, identifier):
+        with self.lock:
+            record = self.records.get(identifier)
+            if not self.valid(record):
+                raise ValueError("Arte compartido no encontrado.")
+            return record
