@@ -8,7 +8,7 @@ import os
 import re
 import time
 from collections.abc import Callable, Iterable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from threading import Lock
 from pathlib import Path
 from typing import NamedTuple
@@ -187,7 +187,7 @@ class Exporter:
         deck_name: str,
         cards: list[DeckCard],
         on_progress: Callable[[int, int, DeckCard], None] | None = None,
-        *, workers: int = 1,
+        *, workers: int = 1, on_completed: Callable[[int, int, DeckCard], None] | None = None,
     ) -> list[ResolvedCard]:
         """Download phase: fetch every unique face image once.
 
@@ -223,6 +223,14 @@ class Exporter:
             # All metadata prefetch happens above; results retain deck order.
             # The caller opts in only for thread-safe strategies.
             with ThreadPoolExecutor(max_workers=min(workers, len(cards))) as pool:
+                if on_completed is not None:
+                    indexed = {pool.submit(self._resolve_card, card, images_dir, {}): i for i, card in enumerate(cards)}
+                    ordered = {}
+                    for done, future in enumerate(as_completed(indexed), 1):
+                        i = indexed[future]
+                        ordered[i] = future.result()
+                        on_completed(done, len(cards), cards[i])
+                    return [ordered[i] for i in range(len(cards))]
                 results = pool.map(lambda card: self._resolve_card(card, images_dir, {}), cards)
                 resolved = []
                 for index, result in enumerate(results):
@@ -236,6 +244,8 @@ class Exporter:
             if on_progress is not None:
                 on_progress(index, len(cards), card)
             resolved.append(self._resolve_card(card, images_dir, unique))
+            if on_completed is not None:
+                on_completed(index + 1, len(cards), card)
         return resolved
 
     def render_pdfs(self, deck_name: str, resolved: list[ResolvedCard], progress=None) -> list[Path]:
