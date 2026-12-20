@@ -452,6 +452,14 @@ class UserLibrary:
             return "No legacy projects or artwork bank to migrate."
         if not self.accounts.exists(name):
             raise ValueError("Create the destination account first.")
+        # An interrupted older migration may have saved some projects but
+        # not its completion marker. Refuse to copy them into another user.
+        legacy_ids = {p.name for p in projects}
+        for folder in (output / "users").glob("*/output"):
+            for collection in ("projects", "deleted-projects"):
+                if any(p.name in legacy_ids for p in (folder / collection).glob("*.json")):
+                    raise ValueError("An incomplete or unmarked legacy migration exists for "
+                                     + folder.parent.name + "; verify the original and copied projects before continuing.")
         self.migrate_legacy(name)
         return f"Legacy library migrated to {name}."
 
