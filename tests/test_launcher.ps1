@@ -6,17 +6,30 @@ Copy-Item (Join-Path $PSScriptRoot "..\proxyforge.ps1") $root
 $launcher = Join-Path $root "proxyforge.ps1"
 $global:LauncherCalls = New-Object System.Collections.Generic.List[string]
 
-function Start-Process {
-    param([string]$FilePath, [string[]]$ArgumentList, [switch]$NoNewWindow, [switch]$PassThru,
-          [string]$RedirectStandardOutput, [string]$RedirectStandardError)
-    $global:LauncherCalls.Add("$FilePath $($ArgumentList -join ' ')")
-    if ($PassThru) {
-        $p = [pscustomobject]@{ ExitCode = 0 }
-        $p | Add-Member ScriptMethod WaitForExit { param($timeout) return $true }
-        $p | Add-Member ScriptMethod Dispose {}
-        $p | Add-Member ScriptMethod Kill {}
-        return $p
+$global:LauncherUseRealProcess = $false
+function New-Object {
+    param([string]$TypeName)
+    if ($TypeName -ne "System.Diagnostics.Process" -or $global:LauncherUseRealProcess) {
+        return Microsoft.PowerShell.Utility\New-Object -TypeName $TypeName
     }
+    $task = [pscustomobject]@{}
+    $task | Add-Member ScriptMethod GetAwaiter { return $this }
+    $task | Add-Member ScriptMethod GetResult { return "" }
+    $stream = [pscustomobject]@{ Task = $task }
+    $stream | Add-Member ScriptMethod ReadToEndAsync { return $this.Task }
+    $p = [pscustomobject]@{ ExitCode = 0; StartInfo = $null; StandardOutput = $stream; StandardError = $stream }
+    $p | Add-Member ScriptMethod Start {
+        $global:LauncherCalls.Add("$($this.StartInfo.FileName) $($this.StartInfo.Arguments)")
+        return $true
+    }
+    $p | Add-Member ScriptMethod WaitForExit { param($timeout) return $true }
+    $p | Add-Member ScriptMethod Dispose {}
+    $p | Add-Member ScriptMethod Kill {}
+    return $p
+}
+function Start-Process {
+    param([string]$FilePath)
+    $global:LauncherCalls.Add("$FilePath")
 }
 function Invoke-WebRequest {
     param($Uri, [switch]$UseBasicParsing, $TimeoutSec)
@@ -77,11 +90,22 @@ try {
     Assert-Call 'up -d --remove-orphans web'
 
     $global:LauncherCalls.Clear()
-    & $launcher Restart -NoBrowser
+    . $launcher Restart -NoBrowser
     Assert-Call 'up -d --remove-orphans --force-recreate web'
     Assert-NoCall 'down|migrate-if-needed'
+    # Exercise the real native process implementation on Windows, not
+    # just the mocked Docker process, including quick successful exits.
+    $global:LauncherUseRealProcess = $true
+    Invoke-Docker -Executable "cmd.exe" -Arguments @("/c","exit","0") -TimeoutSeconds 10 -Quiet
+    $failure = $null
+    try {
+        Invoke-Docker -Executable "cmd.exe" -Arguments @("/c",'"echo launcher-probe-error 1>&2 & exit /b 7"') -TimeoutSeconds 10 -Quiet
+    } catch { $failure = $_.Exception.Message }
+    if ($failure -notmatch 'code 7' -or $failure -notmatch 'launcher-probe-error') {
+        throw "Native process exit/error capture failed: $failure"
+    }
     Write-Host "Launcher smoke tests passed."
 } finally {
     Remove-Item -LiteralPath $root -Recurse -Force
-    Remove-Variable LauncherCalls -Scope Global -ErrorAction SilentlyContinue
+    Remove-Variable LauncherCalls,LauncherUseRealProcess -Scope Global -ErrorAction SilentlyContinue
 }
