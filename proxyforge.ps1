@@ -141,10 +141,19 @@ function Invoke-PendingMigration {
     # service before touching the shared JSON bank, including during backup.
     Invoke-Compose -Arguments @("stop","web")
     Backup-Legacy
-    Write-Host "Ensuring account $owner exists; existing passwords are unchanged." -ForegroundColor Cyan
-    Invoke-Interactive -Arguments ($Compose + @("run","--rm","--no-deps","web","python","-m","src.accounts","ensure",$owner))
-    Write-Host "Migrating existing data to $owner..." -ForegroundColor Cyan
-    Invoke-Interactive -Arguments ($Compose + @("run","--rm","--no-deps","-T","web","python","-u","-m","src.accounts","migrate-if-needed",$owner))
+    # Separate container startup from interactive password entry. In particular,
+    # a stuck Docker "Created" state must time out instead of hiding a prompt.
+    $maintenance = "proxyforge-maintenance"
+    Invoke-Compose -Arguments @("run","-d","--no-deps","--name",$maintenance,"web","sleep","infinity")
+    try {
+        Write-Host "Ensuring account $owner exists; existing passwords are unchanged." -ForegroundColor Cyan
+        Invoke-Interactive -Arguments @("exec","-it",$maintenance,"python","-m","src.accounts","ensure",$owner)
+        Write-Host "Migrating existing data to $owner..." -ForegroundColor Cyan
+        # Do not impose a time limit on the actual disk migration.
+        Invoke-Interactive -Arguments @("exec","-i",$maintenance,"python","-u","-m","src.accounts","migrate-if-needed",$owner)
+    } finally {
+        Invoke-Docker -Arguments @("rm","-f",$maintenance) -TimeoutSeconds 60
+    }
 }
 
 function Start-Library {
