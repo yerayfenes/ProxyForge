@@ -461,25 +461,27 @@ class Soriano:
                 eligible = [j for j, (k, c) in enumerate(zip(tasks, lookups))
                             if not k[0].startswith("token:") and not c.requires_back
                             and not (c.art or "").startswith("file:")]
-                prime = getattr(self.strategy, "prefetch_art_catalog", None)
-                notify("Buscando ediciones y artes compatibles")
-                if eligible and prime:
-                    prime([lookups[j].name for j in eligible])
-                select_printing = getattr(self.strategy, "preferred_import_printing", None) if respect_printing else None
-                def choose(j):
-                    if select_printing:
-                        candidate = select_printing(lookups[j])
-                        if candidate is not None:
-                            return candidate
-                    return prefer(lookups[j], self.art_style)
-                with ThreadPoolExecutor(max_workers=self.workers) as pool:
-                    preferred = []
-                    for n, result in enumerate(pool.map(choose, eligible), 1):
-                        preferred.append(result)
-                        notify("Seleccionando artes", n, len(eligible))
                 original_lookups = list(lookups)
-                for j, candidate in zip(eligible, preferred):
-                    lookups[j] = candidate
+                prime = getattr(self.strategy, "prefetch_art_catalog", None)
+                select_printing = getattr(self.strategy, "preferred_import_printing", None) if respect_printing else None
+                style_indexes = list(eligible)
+                if select_printing:
+                    style_indexes = []
+                    notify("Comprobando ediciones originales", 0, len(eligible))
+                    with ThreadPoolExecutor(max_workers=self.workers) as pool:
+                        for n, (j, candidate) in enumerate(zip(eligible, pool.map(lambda j: select_printing(lookups[j]), eligible)), 1):
+                            if candidate is None:
+                                style_indexes.append(j)
+                            else:
+                                lookups[j] = candidate
+                            notify("Comprobando ediciones originales", n, len(eligible))
+                notify("Buscando ediciones y artes compatibles")
+                if style_indexes and prime:
+                    prime([lookups[j].name for j in style_indexes])
+                with ThreadPoolExecutor(max_workers=self.workers) as pool:
+                    for n, (j, candidate) in enumerate(zip(style_indexes, pool.map(lambda j: prefer(lookups[j], self.art_style), style_indexes)), 1):
+                        lookups[j] = candidate
+                        notify("Seleccionando artes", n, len(style_indexes))
             notify("Descargando imágenes", 0, len(lookups))
             results = self.exporter.resolve_images(pid, lookups, workers=self.workers,
                 on_progress=(lambda i, total, card: notify("Resolviendo imágenes", i + 1, total)) if progress else None)
