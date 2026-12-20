@@ -117,7 +117,7 @@ def test_legacy_migration_copies_existing_art_and_private_custom_tokens(tmp_path
     assert copied.card_count() == 3 and copied.resolved[0].front_path.is_file()
     assert copied.resolved[0].front_path.parent == lib.bank.assets
     assert original.is_file()
-    assert a.get(custom.id).resolved[0].front_path.parent == a.cache
+    assert a.get(custom.id).resolved[0].front_path.parent == lib.bank.assets
     assert lib.bank.variants("Unique private token", True) == []
     assert b.store.list() == []
     assert old.get(p.id).resolved[0].front_path == original
