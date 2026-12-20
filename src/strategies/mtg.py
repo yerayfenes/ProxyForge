@@ -342,6 +342,31 @@ class MTGStrategy(TCGStrategy):
                 result[(name, art)] = language_status(data.get("lang"))
         return result
 
+    def preferred_import_printing(self, card):
+        """Try the imported printing before personal style, for a new image.
+
+        Exact community scans must have the same set AND collector. Prefer
+        verified English official art over an unlabelled community match.
+        """
+        clean, edition, number = _printing_target(card.name, _scryfall_art(card.art))
+        if not edition or not number:
+            return None
+        checked = self.soriano_faces(card)
+        if checked is None:
+            return None
+        if checked.requires_back:
+            return checked
+        data = self._resolve_card(card.name, f"{edition}:{number}")
+        if (not data or not _official_readable(data) or not _names_match(data, clean)
+                or str(data.get("set", "")).casefold() != edition.casefold()
+                or _collector_key(str(data.get("collector_number", ""))) != _collector_key(number)):
+            return None
+        # The official image is the closest reliable representation of the
+        # Archidekt selection; style proxies can change its illustration.
+        if self._extract_image_url(data):
+            return checked.model_copy(update={"art": f"scryfall:{edition}:{number}"})
+        return None
+
     def preferred_new_card(self, card, preference):
         """Choose a new single-face image without honoring imported art edition.
 
