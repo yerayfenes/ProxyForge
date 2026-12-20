@@ -54,6 +54,33 @@ The automatic reserve is intentionally small: 1–2 generator copies → 1 token
 
 The original `docker-compose.yml` continues to run the local, unauthenticated single-user application on loopback. Use **`docker-compose.portainer.yml`** for the authenticated server. It is designed for one container replica, on a private server/VPN behind an HTTPS reverse proxy. Do not expose the built-in Python HTTP server directly to the Internet.
 
+### Local Windows launcher
+
+For local multi-user use on Windows 10/11 with Docker Desktop, double-click **`proxyforge.cmd`** in the repository or run it from PowerShell. It invokes `proxyforge.ps1` with the multi-user Compose file, binds to loopback and allows local HTTP cookies. It uses the repository's existing `input`, `output` and `data` directories.
+
+```powershell
+.\proxyforge.cmd
+.\proxyforge.cmd AddUser -Username anotheruser
+.\proxyforge.cmd Users
+.\proxyforge.cmd Restart
+.\proxyforge.cmd Reset
+.\proxyforge.cmd Update
+.\proxyforge.cmd Status
+.\proxyforge.cmd Stop
+.\proxyforge.cmd RecoverDocker
+```
+
+- **Start** (default): starts Docker Desktop if needed, checks engine readiness with a timeout, builds the cached image and opens the login page when the server is ready.
+- **AddUser**: creates an account using an interactive password prompt (12 characters minimum). Existing accounts are not reset, and the new account starts with its own empty library and access to the shared art bank. Use `Users` to list accounts.
+- **Restart**: recreates the web container; **Reset**: removes the stack containers/network and recreates them, never deleting persistent data or volumes. Neither shuts down unrelated WSL distributions.
+- **Update**: fast-forward pulls the current `archidekt-soriano` branch, then builds and starts it; ordinary starts do not pull automatically.
+- **RecoverDocker**: explicit, confirmed Docker Desktop/WSL restart for stuck container creation. This affects all Docker Desktop containers and WSL distributions; save unrelated work first. Older Docker Desktop versions may require quitting it manually.
+- **Status** and **Stop** inspect or stop the service. Add `-NoBrowser` to suppress automatic browser opening.
+
+On startup the launcher checks for an unmigrated legacy library. If present, it asks which existing or new account should own it, stops the service, backs up the data outside the repository, and runs an offline migration in a maintenance container. To specify that owner, use `.\proxyforge.cmd Start -LegacyOwner yeray`. If a completion marker exists for any user, migration is skipped, including when adding a new user. A partial or unmarked migration with overlapping project IDs stops with an error instead of duplicating or overwriting collections. Preserve the backup; inspect any incomplete migration before retrying. Do not run multiple launchers or maintenance commands concurrently.
+
+The launcher works with Windows PowerShell 5.1 and does not change the system execution policy; the CMD wrapper sets policy only for its child PowerShell process. It is not intended for remote Portainer hosts. The HTTPS defaults of the standalone server stack remain unchanged.
+
 ### Deploy
 
 1. On the Docker host, create persistent directories `/opt/proxyforge/input`, `/opt/proxyforge/output` and `/opt/proxyforge/data`. Use a different absolute location by setting `PROXYFORGE_DATA_DIR`.
