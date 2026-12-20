@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import shutil
+import hashlib
+from uuid import uuid4
 from pathlib import Path
 from threading import RLock
 
@@ -14,12 +16,15 @@ from .projects import Project, ProjectStore
 from .shared_bank import SharedBank
 from .soriano import Soriano
 from .tokens import custom_token_name
+from .strategies.local import LocalStrategy
 
 
 class MultiUserSoriano(Soriano):
     def __init__(self, root, bank, strategy=None):
         self.shared = bank
         self.request_lock = RLock()
+        self.upload_index = Path(root) / "output" / "uploads.json"
+        self.uploads = json.loads(self.upload_index.read_text(encoding="utf-8")) if self.upload_index.is_file() else {}
         super().__init__(root, strategy)
 
     def migrate_name_bank(self):
