@@ -64,6 +64,10 @@ class Accounts:
         with self.connect() as db:
             return db.execute("SELECT 1 FROM users WHERE name=?", (name,)).fetchone() is not None
 
+    def names(self):
+        with self.connect() as db:
+            return [row[0] for row in db.execute("SELECT name FROM users ORDER BY name")]
+
     def count(self):
         with self.connect() as db:
             return db.execute("SELECT count(*) FROM users").fetchone()[0]
@@ -129,13 +133,21 @@ def main():
     parser = argparse.ArgumentParser(description="Provision ProxyForge users (no public signup)")
     parser.add_argument("--root", type=Path, default=Path("."))
     sub = parser.add_subparsers(dest="action", required=True)
-    for action in ("add", "remove", "migrate"):
+    sub.add_parser("list")
+    for action in ("add", "ensure", "remove", "migrate", "migrate-if-needed"):
         p = sub.add_parser(action)
         p.add_argument("username")
     args = parser.parse_args()
     root = args.root.resolve()
     accounts = Accounts(root / "output" / "accounts.sqlite3")
-    if args.action == "add":
+    if args.action == "list":
+        for name in accounts.names():
+            print(name)
+    elif args.action in ("add", "ensure"):
+        name = username_key(args.username)
+        if args.action == "ensure" and accounts.exists(name):
+            print("Account already exists:", name)
+            return
         password = getpass.getpass("Password (min 12 characters): ")
         if password != getpass.getpass("Repeat password: "):
             parser.error("Passwords do not match.")
@@ -148,8 +160,13 @@ def main():
         name = username_key(args.username)
         if not accounts.exists(name):
             parser.error("Create the destination account first.")
-        UserLibrary(root).migrate_legacy(name)
-        print("Legacy library copied to", name)
+        library = UserLibrary(root)
+        if args.action == "migrate-if-needed":
+            result = library.migrate_if_needed(name)
+            print(result)
+        else:
+            library.migrate_legacy(name)
+            print("Legacy library copied to", name)
 
 
 if __name__ == "__main__":
