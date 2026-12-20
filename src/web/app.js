@@ -338,9 +338,9 @@ $("import").onclick=()=>run(async()=>{
   setOperationProgress("Actualizando biblioteca y vistas previas");
   for(const p of r.projects)selected.add(p.id);
   invalidate();await refresh();
-  const reused=r.projects.reduce((n,p)=>n+p.reused_entries,0), missing=r.projects.reduce((n,p)=>n+p.unique_missing_faces,0);
-  $("import-report").textContent=r.projects.length?`Banco de imágenes: ${reused} referencias reutilizadas · ${missing} búsquedas de imágenes necesarias.`:"";
-  if(r.projects.length){await openProject(r.projects.at(-1).id);const scope=Object.fromEntries(r.projects.map(p=>[p.id,p.new_indexes]));const ids=r.projects.filter(p=>p.new_indexes.length).map(p=>p.id);if($("scan-import").checked&&ids.length)await scanProjects(ids,false,$("best-import").checked,scope);}
+  const reused=r.projects.reduce((n,p)=>n+p.reused_entries,0), missing=r.projects.reduce((n,p)=>n+p.unique_missing_faces,0), pending=r.projects.reduce((n,p)=>n+(p.missing_entries||0),0);
+  $("import-report").textContent=r.projects.length?`Banco de imágenes: ${reused} referencias reutilizadas · ${missing} imágenes buscadas · ${pending?pending+" referencias pendientes de revisión":"Sin referencias faltantes"}.`:"";
+  if(r.projects.length)await openProject(r.projects.at(-1).id);
   if(r.errors.length)throw new Error(r.errors.join("\n"));
   $("urls").value="";$("decktext").value="";
 },"Importando mazos",true);
