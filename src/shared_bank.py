@@ -12,6 +12,7 @@ from PIL import Image
 import shutil
 from .exporter import estimate_print_dpi
 from .models import ArtOption
+from .previews import PreviewCache
 from .art_style import style_rank, option_language
 
 
@@ -21,6 +22,7 @@ class SharedBank:
         self.assets = self.directory / "images"
         self.assets.mkdir(parents=True, exist_ok=True)
         self.index = self.directory / "variants.json"
+        self.previews = PreviewCache(self.directory / ".preview-cache")
         self.lock = RLock()
         self.records = json.loads(self.index.read_text(encoding="utf-8")) if self.index.exists() else {}
         self.by_key = {}
