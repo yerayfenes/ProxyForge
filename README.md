@@ -130,6 +130,8 @@ The compactor only operates on shared and per-user image directories, never on t
 
 ### Move an existing local library
 
+For an already authenticated Windows installation, copy the complete data directories, including the existing accounts database, without creating accounts or rerunning the legacy migration. For a split TrueNAS image library, follow [the Portainer + TrueNAS migration guide](docs/portainer-truenas.md) and use `docker-compose.truenas.yml`. The legacy migration below is only for a pre-multi-user library.
+
 Stop the old application and back up/copy its complete `input`, `output` and `data` directories into the host data directory, preserving the original folder structure. Do not copy only project JSON: original images and bank records are required. The old Docker paths under `/app/input` and `/app/output` remain valid.
 
 Create the destination account as above. Stop the Portainer web container before migration (the shared JSON bank must not be open in another process). Run a one-off container on the Docker host:

@@ -1,0 +1,48 @@
+# Docker Standalone / Portainer with a TrueNAS NFS mount on the Docker host.
+# Keep the existing in-container image paths: do not rewrite project JSON.
+services:
+  web:
+    image: proxyforge-server:local
+    build:
+      context: .
+    restart: unless-stopped
+    ports:
+      - "${PROXYFORGE_BIND_IP:-127.0.0.1}:8501:8501"
+    environment:
+      PROXYFORGE_MULTIUSER: "1"
+      PROXYFORGE_SECURE_COOKIE: "${PROXYFORGE_SECURE_COOKIE:-1}"
+      PROXYFORGE_WORKERS: "${PROXYFORGE_WORKERS:-12}"
+      PROXYFORGE_PDF_WORKERS: "${PROXYFORGE_PDF_WORKERS:-4}"
+    # Fail closed if the NAS is absent, uninitialized or not writable.
+    command:
+      - sh
+      - -ec
+      - |
+        if [ ! -f /app/output/shared-art/images/.proxyforge-nas ]; then
+          echo "TrueNAS image storage is missing its .proxyforge-nas marker." >&2
+          exit 1
+        fi
+        probe=$$(mktemp /app/output/shared-art/images/.proxyforge-write-XXXXXX)
+        rm -- "$$probe"
+        exec python -m src.server --host 0.0.0.0
+    volumes:
+      - type: bind
+        source: "${PROXYFORGE_DATA_DIR:-/opt/proxyforge}/input"
+        target: /app/input
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${PROXYFORGE_DATA_DIR:-/opt/proxyforge}/output"
+        target: /app/output
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${PROXYFORGE_DATA_DIR:-/opt/proxyforge}/data"
+        target: /app/data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${PROXYFORGE_NAS_IMAGES_DIR:?Set the mounted TrueNAS images directory}"
+        target: /app/output/shared-art/images
+        bind:
+          create_host_path: false
