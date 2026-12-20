@@ -50,7 +50,7 @@ class Soriano:
         self.previews = PreviewCache(self.output / ".preview-cache")
         self.exporter = Exporter(
             self.strategy, str(self.output / "mtg"), soriano=True, shared_images_dir=self.downloads,
-            strategy_factory=lambda name: LocalStrategy(str(self.images))
+            strategy_factory=lambda name: self.local_strategy()
             if name == "local" else self.strategy,
         )
         self.default = self.images / "soriano-playtest-back.png"
@@ -371,7 +371,7 @@ class Soriano:
             if token and custom_token_name(card.name):
                 path = None
                 if (card.art or "").startswith("file:") and card.art[5:] in self.backs():
-                    path = self.images / card.art[5:]
+                    path = self.image_path(card.art[5:])
                 return ResolvedCard(card=card, front_path=path)
             return underlying(card)
         item = self.apply_item(item, token)
@@ -691,7 +691,7 @@ class Soriano:
                 "back_padding": padding.get(item.back_path),
             })
         return dict(self.summary(p), source=p.source_url, warnings=p.token_warnings,
-                    common_back=p.common_back.name, common_back_padding=padding.get(p.common_back), entries=entries,
+                    common_back=self.common_back_name(p.common_back), common_back_padding=padding.get(p.common_back), entries=entries,
                     token_list=self.token_list(p) if p.kind == "deck" else [])
 
     def add(self, url="", text="", name="mazo", tokens=True, report=None, respect_printing=False, progress=None):
@@ -737,7 +737,7 @@ class Soriano:
     def custom_face(self, encoded):
         """Cache uploaded card-face pixels by content, with no external lookup."""
         marker = "file:" + self.save_image(encoded)
-        source = self.images / marker[5:]
+        source = self.image_path(marker[5:])
         target = self.cache / (self.exporter.cache_key(None, "", marker) + ".png")
         if not target.is_file():
             # Normalize container format without reducing pixel dimensions.
@@ -822,6 +822,28 @@ class Soriano:
         self.store.save(p)
         return p
 
+    def local_strategy(self):
+        return LocalStrategy(str(self.images))
+
+    def image_path(self, name):
+        return self.images / name
+
+    def common_back_name(self, path):
+        return path.name
+
+    def store_upload(self, name, raw):
+        path = self.images / name
+        if not path.is_file():
+            path.write_bytes(raw)
+        return name
+
+    def upload_face(self, marker, card):
+        source = self.image_path(marker[5:])
+        target = self.cache / (self.exporter.cache_key(card.tcg, card.name, marker) + ".png")
+        if not target.is_file():
+            shutil.copyfile(source, target)
+        return target
+
     def backs(self):
         return sorted(p.name for p in self.images.iterdir()
                       if p.is_file() and p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"))
@@ -839,10 +861,7 @@ class Soriano:
         except (ValueError, OSError) as exc:
             raise ValueError("Imagen no válida.") from exc
         name = "custom-" + hashlib.sha256(raw).hexdigest()[:20] + ext
-        path = self.images / name
-        if not path.is_file():
-            path.write_bytes(raw)
-        return name
+        return self.store_upload(name, raw)
 
     def change(self, p, data):
         if "name" in data:
@@ -851,9 +870,9 @@ class Soriano:
             name = data["common_back"]
             if name not in self.backs():
                 raise ValueError("Reverso no encontrado.")
-            p.common_back = self.images / name
+            p.common_back = self.image_path(name)
         if "image" in data:
-            p.common_back = self.images / self.save_image(data["image"])
+            p.common_back = self.image_path(self.save_image(data["image"]))
         self.store.save(p)
         return p
 
@@ -905,10 +924,7 @@ class Soriano:
             if face == "back" and not (card.requires_back or card.back_name):
                 raise ValueError("Esta carta usa el reverso común del proyecto.")
             marker = "file:" + self.save_image(data["image"])
-            source = self.images / marker[5:]
-            target = self.cache / (self.exporter.cache_key(card.tcg, card.name, marker) + ".png")
-            if not target.is_file():
-                shutil.copyfile(source, target)
+            target = self.upload_face(marker, card)
             if face == "front":
                 if not card.requires_back:
                     card = card.model_copy(update={"art": marker})
@@ -963,7 +979,7 @@ class Soriano:
                 for field, marker in (("front_path", item.card.art), ("back_path", item.card.back_art)):
                     path = getattr(item, field)
                     if (not path or not path.is_file()) and marker and marker.startswith("file:"):
-                        source = self.images / marker[5:]
+                        source = self.image_path(marker[5:])
                         if source.is_file():
                             _, updates[field] = self.custom_face(base64.b64encode(source.read_bytes()).decode())
                 if updates:
