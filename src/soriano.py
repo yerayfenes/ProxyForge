@@ -47,13 +47,13 @@ class Soriano:
         self.cache.mkdir(parents=True, exist_ok=True)
         self.downloads = self.cache / '.downloads'
         self.downloads.mkdir(exist_ok=True)
-        self.previews = PreviewCache(self.output / ".preview-cache")
+        self.previews = self.preview_cache()
         self.exporter = Exporter(
             self.strategy, str(self.output / "mtg"), soriano=True, shared_images_dir=self.downloads,
             strategy_factory=lambda name: self.local_strategy()
             if name == "local" else self.strategy,
         )
-        self.default = self.images / "soriano-playtest-back.png"
+        self.default = self.default_image_path()
         if not self.default.is_file():
             image = Image.new("RGB", (1488, 2079), "#18252c")
             draw = ImageDraw.Draw(image)
@@ -821,6 +821,12 @@ class Soriano:
         p.resolved[i] = item.model_copy(update={**updates, "card": card})
         self.store.save(p)
         return p
+
+    def preview_cache(self):
+        return PreviewCache(self.output / ".preview-cache")
+
+    def default_image_path(self):
+        return self.images / "soriano-playtest-back.png"
 
     def local_strategy(self):
         return LocalStrategy(str(self.images))
