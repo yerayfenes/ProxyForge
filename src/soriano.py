@@ -724,7 +724,32 @@ class Soriano:
         self.store.save(p)
         self.save_selections()
         self.cleanup_bank()
+        # The primary resolver already tries the preferred art and original
+        # printing. Only query full galleries for unresolved ordinary cards.
+        # Never replace good images, manual uploads, or mix physical DFCs.
+        missing = [i for i in self.missing_indexes(p)
+                   if i < p.token_start and not p.resolved[i].card.requires_back
+                   and not p.resolved[i].card.back_name
+                   and not (p.resolved[i].card.art or "").startswith("file:")]
+        for start in range(0, len(missing), 24):
+            batch = missing[start:start + 24]
+            notify("Buscando alternativas para imágenes faltantes", start, len(missing))
+            try:
+                self.scan_batch(p, batch, best=True, max_candidates=4)
+            except Exception:
+                # The imported project is already saved. A provider failure
+                # must not lose the deck or turn it into a duplicate import.
+                logging.exception("Automatic missing-image recovery failed")
+            notify("Buscando alternativas para imágenes faltantes",
+                   start + len(batch), len(missing))
         return p
+
+    def missing_indexes(self, p):
+        return [i for i, item in enumerate(p.resolved)
+                if i not in p.excluded_tokens and (
+                    not self.valid(item.front_path) or
+                    ((item.card.requires_back or item.card.back_name)
+                     and not self.valid(item.back_path)))]
 
     def create_token_project(self, name):
         if not isinstance(name, str) or not name.strip() or len(name.strip()) > 200:
@@ -1156,7 +1181,7 @@ class Soriano:
             tmp.replace(self.catalog_path)
         return [option for a in self.catalog[name] if readable_option(option := ArtOption.model_validate(a))]
 
-    def scan_batch(self, p, indexes, fresh=False, best=False, reset=False):
+    def scan_batch(self, p, indexes, fresh=False, best=False, reset=False, max_candidates=None):
         """Fetch artwork catalogs for a group, then apply upgrades in one write.
 
         The expensive metadata queries and image downloads overlap. Only the
@@ -1237,7 +1262,7 @@ class Soriano:
                 eligible = [o.value for o in options if readable_option(o) and self.option_dpi(o) > dpi
                             and (o.value != card.art or not self.valid(item.front_path))]
                 if eligible:
-                    candidates.setdefault(k, (i, dpi, card, eligible))
+                    candidates.setdefault(k, (i, dpi, card, eligible[:max_candidates]))
 
         if candidates:
             previous = self.managed_paths()
