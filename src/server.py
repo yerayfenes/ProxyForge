@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urlsplit
 from .soriano import Soriano
 from .multiuser import UserLibrary
 from .accounts import SESSION_SECONDS
+from .progress import ProgressRegistry
 
 STATIC = Path(__file__).parent / "web"
 MAX_BODY = 40 * 1024 * 1024
@@ -25,6 +26,7 @@ def handler_for(app, secure_cookie=True):
     multi = isinstance(app, UserLibrary)
     # Concurrent UI image reads; serialize stateful operations and mutations.
     state_lock = RLock()
+    operations = ProgressRegistry()
     preview_slots = BoundedSemaphore(min(8, app.workers))
     class Handler(BaseHTTPRequestHandler):
         def session_token(self):
@@ -96,6 +98,10 @@ def handler_for(app, secure_cookie=True):
                 return
             if not self.authorize():
                 return
+            if len(parts) == 3 and parts[:2] == ["api", "progress"]:
+                value = operations.get(self.username, parts[2])
+                self.json(value or {"error": "Operación no encontrada."}, 200 if value else 404)
+                return
             if ((len(parts) == 6 and parts[:2] == ["api", "projects"] and parts[3] == "image")
                     or parts[:2] in (["api", "shared-art"], ["api", "pdf"])):
                 with preview_slots:
@@ -149,6 +155,7 @@ def handler_for(app, secure_cookie=True):
             self._post()
 
         def _post(self):
+            operation = None
             try:
                 # The local app accepts JSON only; cross-origin browser forms
                 # cannot mutate the project library.
@@ -178,6 +185,10 @@ def handler_for(app, secure_cookie=True):
                     return
                 if not self.authorize():
                     return
+                if parts in (["api", "import"], ["api", "order"]):
+                    identifier = data.get("operation")
+                    notify = operations.begin(self.username, identifier, "Importando mazos" if parts[-1] == "import" else "Generando PDF")
+                    operation = identifier
                 # Serialize heavy mutations globally to bound RAM/API usage; other
                 # users can still browse their own projects and download PDFs.
                 with state_lock, (self.app.request_lock if multi else nullcontext()):
@@ -185,11 +196,16 @@ def handler_for(app, secure_cookie=True):
                         self.json(self.app.set_style_preference(data))
                     elif parts == ["api", "import"]:
                         results, errors = [], []
-                        urls = data.get("urls", [])
-                        for url in dict.fromkeys(urls):
+                        urls = list(dict.fromkeys(data.get("urls", [])))
+                        total = len(urls) + bool(data.get("text", "").strip())
+                        respect = data.get("respect_printing") is True
+                        def deck_progress(number):
+                            return lambda stage, done=0, count=0: notify(f"Mazo {number}/{total} · {stage}", done, count)
+                        for number, url in enumerate(urls, 1):
                             try:
                                 report = {}
-                                project = self.app.add(url=url, tokens=data.get("tokens", True), report=report)
+                                project = self.app.add(url=url, tokens=data.get("tokens", True), report=report,
+                                    respect_printing=respect, progress=deck_progress(number) if operation else None)
                                 results.append(dict(self.app.summary(project), **report))
                             except Exception as exc:
                                 errors.append(f"{url}: {exc}")
@@ -197,15 +213,18 @@ def handler_for(app, secure_cookie=True):
                             try:
                                 report = {}
                                 project = self.app.add(text=data["text"], name=data.get("name", "mazo"),
-                                                  tokens=data.get("tokens", True), report=report)
+                                                  tokens=data.get("tokens", True), report=report, respect_printing=respect,
+                                                  progress=deck_progress(total) if operation else None)
                                 results.append(dict(self.app.summary(project), **report))
                             except Exception as exc:
                                 errors.append(str(exc))
+                        notify("Importación finalizada", len(results)+len(errors), total)
                         self.json({"projects": results, "errors": errors})
                     elif parts == ["api", "custom-project"]:
                         self.json(self.app.detail(self.app.create_token_project(data.get("name", ""))), 201)
                     elif parts == ["api", "order"]:
-                        path = self.app.order(data["ids"])
+                        path = self.app.order(data["ids"], progress=notify) if operation else self.app.order(data["ids"])
+                        notify("PDF listo para descargar", 1, 1)
                         self.json({"url": "/api/pdf/" + path.parent.name})
                     elif len(parts) >= 3 and parts[:2] == ["api", "projects"]:
                         p = self.app.get(parts[2])
@@ -259,6 +278,9 @@ def handler_for(app, secure_cookie=True):
             except Exception:
                 log.exception("POST failed")
                 self.json({"error": "Error interno. Consulta la terminal."}, 500)
+            finally:
+                if operation:
+                    operations.finish(self.username, operation)
     return Handler
 
 
