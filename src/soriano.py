@@ -408,12 +408,14 @@ class Soriano:
             self.publish(item, token, "back")
         return self.apply_item(item, token)
 
-    def resolve_batch(self, pid, entries, token_start, report=None):
+    def resolve_batch(self, pid, entries, token_start, report=None, respect_printing=False, progress=None):
         """Plan unique missing faces, download concurrently, publish serially.
 
         The workers never mutate the canonical bank or project JSON. Existing
         bank hits skip all network work, and paired token faces share a task.
         """
+        notify = progress or (lambda *args: None)
+        notify("Comprobando banco de imágenes")
         start = time.monotonic()
         tasks = {}
         new_indexes = []
@@ -449,6 +451,7 @@ class Soriano:
             inputs = list(tasks.values())
             lookups = [self.lookup_card(c) for c in inputs]
             prefetch = getattr(self.strategy, "prefetch_soriano_metadata", None)
+            notify("Consultando metadatos de cartas", 0, 0)
             if prefetch:
                 prefetch(lookups)
             prefer = getattr(self.strategy, "preferred_new_card", None)
@@ -459,28 +462,43 @@ class Soriano:
                             if not k[0].startswith("token:") and not c.requires_back
                             and not (c.art or "").startswith("file:")]
                 prime = getattr(self.strategy, "prefetch_art_catalog", None)
+                notify("Buscando ediciones y artes compatibles")
                 if eligible and prime:
                     prime([lookups[j].name for j in eligible])
+                select_printing = getattr(self.strategy, "preferred_import_printing", None) if respect_printing else None
+                def choose(j):
+                    if select_printing:
+                        candidate = select_printing(lookups[j])
+                        if candidate is not None:
+                            return candidate
+                    return prefer(lookups[j], self.art_style)
                 with ThreadPoolExecutor(max_workers=self.workers) as pool:
-                    preferred = list(pool.map(lambda j: prefer(lookups[j], self.art_style), eligible))
+                    preferred = []
+                    for n, result in enumerate(pool.map(choose, eligible), 1):
+                        preferred.append(result)
+                        notify("Seleccionando artes", n, len(eligible))
                 original_lookups = list(lookups)
                 for j, candidate in zip(eligible, preferred):
                     lookups[j] = candidate
-            results = self.exporter.resolve_images(pid, lookups, workers=self.workers)
+            notify("Descargando imágenes", 0, len(lookups))
+            results = self.exporter.resolve_images(pid, lookups, workers=self.workers,
+                on_progress=(lambda i, total, card: notify("Resolviendo imágenes", i + 1, total)) if progress else None)
             if prefer:
                 # A failed preferred download can fall back to the original
                 # reference; do not download another version after success.
                 fallback = [j for j in eligible if not self.valid(results[j].front_path)
                             and lookups[j] != original_lookups[j]]
                 if fallback:
+                    notify("Recuperando artes alternativos", 0, len(fallback))
                     recovered = self.exporter.resolve_images(pid, [original_lookups[j] for j in fallback],
-                                                             workers=self.workers)
+                        workers=self.workers, on_progress=(lambda i, total, card: notify("Recuperando artes alternativos", i + 1, total)) if progress else None)
                     for j, result in zip(fallback, recovered):
                         results[j] = result
             for k, card, result in zip(tasks, inputs, results):
                 prepared[k] = result.model_copy(update={"card": self.restore_reference(card, result.card)})
 
         resolved = []
+        notify("Organizando cartas y fichas", 0, len(entries))
         for i, item in enumerate(entries):
             token = i >= token_start
             def reuse(card):
@@ -498,6 +516,7 @@ class Soriano:
                         "front_only": result.card.front_only})
                 return result.model_copy(update={"card": updated})
             resolved.append(self.resolve_with_bank(pid, item, token, reuse))
+            notify("Organizando cartas y fichas", i + 1, len(entries))
         logging.info("Resolved %d references (%d unique missing faces, %d workers) in %.2fs",
                      len(entries), len(tasks), self.workers, time.monotonic()-start)
         return resolved
@@ -673,7 +692,9 @@ class Soriano:
                     common_back=p.common_back.name, common_back_padding=padding.get(p.common_back), entries=entries,
                     token_list=self.token_list(p) if p.kind == "deck" else [])
 
-    def add(self, url="", text="", name="mazo", tokens=True, report=None):
+    def add(self, url="", text="", name="mazo", tokens=True, report=None, respect_printing=False, progress=None):
+        notify = progress or (lambda *args: None)
+        notify("Leyendo lista del mazo")
         if url.strip():
             name, text = import_deck_url(url)
         cards = parse_deck_text(text)
@@ -687,10 +708,13 @@ class Soriano:
         count = len(cards)
         warnings = []
         if tokens:
+            notify("Identificando fichas del mazo")
             extra, warnings = discover_tokens(cards)
             cards.extend(extra)
         pid = uuid4().hex
-        resolved = self.resolve_batch(pid, [ResolvedCard(card=card) for card in cards], count, report=report)
+        resolved = self.resolve_batch(pid, [ResolvedCard(card=card) for card in cards], count, report=report,
+                                      respect_printing=respect_printing, progress=progress)
+        notify("Guardando proyecto e imágenes")
         p = Project(id=pid, name=name.strip() or "mazo", source_url=url, deck_text=text,
                     resolved=resolved, token_start=count, token_warnings=warnings,
                     common_back=self.default)
@@ -1378,7 +1402,9 @@ class Soriano:
         return {"total": len(options), "options": [
             dict(a.model_dump(mode="json"), dpi=self.option_dpi(a), language_status=option_language(a)) for a in options[offset:offset+48]]}
 
-    def order(self, ids):
+    def order(self, ids, progress=None):
+        notify = progress or (lambda *args: None)
+        notify("Validando cartas y reversos")
         projects = [self.get(pid) for pid in dict.fromkeys(ids)]
         entries = combine_projects(projects)
         # A named bank image may change without changing its path or art marker.
@@ -1394,9 +1420,11 @@ class Soriano:
         def hash_image(path):
             with path.open("rb") as source:
                 return hashlib.file_digest(source, "sha256").digest()
+        notify("Comprobando imágenes y PDF existente", 0, len(images))
         with ThreadPoolExecutor(max_workers=min(4, self.workers)) as pool:
-            for image_hash in pool.map(hash_image, images):
+            for i, image_hash in enumerate(pool.map(hash_image, images), 1):
                 digest.update(image_hash)
+                notify("Comprobando imágenes y PDF existente", i, len(images))
         signature = digest.hexdigest()[:20]
         job = "pedido_" + signature
         path = self.output / "mtg" / job / ("soriano_" + job + ".pdf")
@@ -1406,7 +1434,10 @@ class Soriano:
                     pdf.seek(-6, os.SEEK_END)
                     if pdf.read() == b"%%EOF\n":
                         logging.info("Reusing completed PDF %s (%.2fs)", job, time.monotonic()-started)
+                        notify("PDF existente listo", 1, 1)
                         return path
+        if progress:
+            return self.exporter.render_pdfs(job, entries, progress=progress)[0]
         return self.exporter.render_pdfs(job, entries)[0]
 
     def order_path(self, job):
