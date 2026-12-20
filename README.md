@@ -70,12 +70,36 @@ The original `docker-compose.yml` continues to run the local, unauthenticated si
 ### Storage and art choices
 
 - `output/accounts.sqlite3`: account hashes and sessions.
-- `output/users/<username>/`: private projects, artwork selections, preferences, private common backs/custom-only projects and generated PDFs.
-- `output/shared-art/images/` and `variants.json`: shared immutable artwork variants, named by card plus content digest. Complete official DFC pairs are kept together; token identities include set/collector. A new version never overwrites an older one. Transient duplicate downloads are removed after the shared record and project are saved.
+- `output/users/<username>/`: private projects, artwork selections, preferences, upload alias manifests, private custom-only project metadata and generated PDFs.
+- `output/shared-art/images/` and `variants.json`: shared immutable artwork variants and private image blobs, stored by full SHA-256 content digest. Different card identities may reference exactly the same bytes. Only registered shared variants are visible to other users. Complete official DFC pairs are kept together; token identities include set/collector. A new version never overwrites an older one. Transient duplicate downloads are removed after the shared record and project are saved.
 - Import checks the personal choice and shared bank before contacting remote providers. New users can select a different shared version through **Elegir arte → Artes del banco compartido** without a download.
 - Artwork uploaded to normal deck cards or deck tokens is shared with all authenticated users. Custom-token-only projects and common reverses remain private. Shared variants are not automatically deleted, even if a project or account is removed.
 - Set a personal style in **Configurar estilo preferido** (frame, contributor, optional tags) or select **Preferir este estilo** from an art option. Apply to one project or **Aplicar estilo a toda la colección**. In server mode only the selected projects belonging to that user are changed. Cached matching versions are preferred; failed or unavailable matches preserve existing artwork. Official pairs, tokens and manually uploaded cards are skipped by the bulk style operation.
 - Styles depend on catalog labels/tags/artist metadata, not visual similarity. A saved art choice is not automatically replaced just by opening or importing a project. Heavy mutations are serialized to bound memory and external API pressure; other users can still browse and download their own PDFs.
+
+### Storage efficiency and auditing
+
+In multi-user mode, all accounts now reference the same immutable, content-addressed image files in `output/shared-art/images/`. New files are named by the full SHA-256 digest of their actual encoded bytes. PNG, JPEG and WebP originals keep their encoding and resolution. A distinct artwork version needs its own bytes; identical files do not. Existing named variants remain valid and matching older files are reused when their bytes match.
+
+A user's `output/uploads.json` maps private file names to blobs; private custom-token projects and common backs do not become public bank entries. Uploaded artwork deliberately applied to ordinary deck cards or deck tokens is registered in the public shared bank. All users reuse one preview cache at `output/shared-art/.preview-cache` and one built-in default back. Old per-user image and preview directories are not automatically deleted.
+
+With the server running, inspect storage without changing anything:
+
+```sh
+docker compose -f docker-compose.portainer.yml exec web python -m src.storage
+```
+
+The report separates shared images, user image files, original legacy images, previews and PDFs. Exact duplicates are measured by SHA-256 and already-linked files are counted once. The figures are logical file bytes, not a filesystem allocation measurement. Run the audit while no import or PDF job is in progress.
+
+For existing multi-user copies, an optional offline compactor preserves every filename and JSON reference by replacing byte-identical copies with filesystem hard links. Back up first and stop the web container:
+
+```sh
+docker compose -f docker-compose.portainer.yml stop web
+docker compose -f docker-compose.portainer.yml run --rm --no-deps web python -m src.storage --compact
+docker compose -f docker-compose.portainer.yml up -d web
+```
+
+The compactor only operates on shared and per-user image directories, never on the original local library, backups, PDF orders or preview caches. It skips files that cannot be linked (for example unsupported Windows bind mounts) and reports the errors. Do not manually edit linked image files in place; use the application to upload a new version. Visually identical files with different encoding or metadata are not merged. Legacy files are retained for rollback; after verifying a migration and keeping a separate backup, they can be archived outside the active data directory. Do not remove the entire output directory: it contains the shared bank and private collections.
 
 ### Move an existing local library
 
