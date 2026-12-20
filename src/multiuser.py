@@ -27,6 +27,76 @@ class MultiUserSoriano(Soriano):
         self.uploads = json.loads(self.upload_index.read_text(encoding="utf-8")) if self.upload_index.is_file() else {}
         super().__init__(root, strategy)
 
+    def preview_cache(self):
+        return self.shared.previews
+
+    def default_image_path(self):
+        return self.shared.directory / "soriano-playtest-back.png"
+
+    def backs(self):
+        names = set(super().backs())
+        names.add(self.default.name)
+        names.update(name for name, path in self.uploads.items() if Path(path).is_file())
+        return sorted(names)
+
+    def image_path(self, name):
+        if not isinstance(name, str) or Path(name).name != name or name in (".", "..") or "\\" in name:
+            raise ValueError("Imagen local no válida.")
+        if name in self.uploads:
+            path = Path(self.uploads[name])
+            if path.resolve().parent != self.shared.assets:
+                raise ValueError("Referencia de imagen no válida.")
+            return path
+        if name == self.default.name:
+            return self.default
+        return super().image_path(name)
+
+    def common_back_name(self, path):
+        if path == self.default:
+            return self.default.name
+        for name, target in self.uploads.items():
+            if Path(target) == path:
+                return name
+        return super().common_back_name(path)
+
+    def save_uploads(self):
+        tmp = self.upload_index.with_name("." + uuid4().hex + ".tmp")
+        try:
+            tmp.write_text(json.dumps(self.uploads, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self.upload_index)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def register_upload(self, name, path):
+        if name in self.uploads and Path(self.uploads[name]) != path:
+            raise ValueError("Ya existe una imagen diferente con este nombre.")
+        if self.uploads.get(name) != str(path):
+            self.uploads[name] = str(path)
+            self.save_uploads()
+        return name
+
+    def store_upload(self, name, raw):
+        path = self.shared.upload(raw, Path(name).suffix)
+        if name in self.uploads and Path(self.uploads[name]) != path:
+            name = "custom-" + hashlib.sha256(raw).hexdigest() + Path(name).suffix
+        return self.register_upload(name, path)
+
+    def upload_face(self, marker, card):
+        return self.shared.asset(self.image_path(marker[5:]))
+
+    def custom_face(self, encoded):
+        name = self.save_image(encoded)
+        return "file:" + name, self.image_path(name)
+
+    def local_strategy(self):
+        # The blob directory is never used as a browsable local directory.
+        # Only the owning account's aliases and private legacy files resolve.
+        owner = self
+        class PrivateLocalStrategy(LocalStrategy):
+            def _resolve_local_file(self, name):
+                return owner.image_path(name) if name in owner.backs() else None
+        return PrivateLocalStrategy(str(self.images))
+
     def migrate_name_bank(self):
         # The old single-user migration overwrites named artwork and is
         # deliberately not run on immutable shared assets.
@@ -377,8 +447,8 @@ class UserLibrary:
         old_images = self.root / "input" / "images"
         if old_images.exists():
             for source in old_images.iterdir():
-                if source.is_file() and not (user.images / source.name).exists():
-                    shutil.copyfile(source, user.images / source.name)
+                if source.is_file() and source.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
+                    user.register_upload(source.name, self.bank.asset(source))
         for file in ("art_catalog.json", "art_style.json"):
             source = legacy / file
             target = user.output / file
@@ -413,9 +483,8 @@ class UserLibrary:
         for p in projects:
             common = source_path(p.common_back)
             if user.valid(common):
-                dest = user.images / common.name
-                if not dest.exists():
-                    shutil.copyfile(common, dest)
+                dest = self.bank.asset(common)
+                user.register_upload(common.name, dest)
                 p.common_back = dest
             else:
                 p.common_back = user.default
@@ -427,10 +496,7 @@ class UserLibrary:
                     for face in ("front_path", "back_path"):
                         source = getattr(item, face)
                         if user.valid(source):
-                            target = user.cache / source.name
-                            if not target.exists():
-                                shutil.copyfile(source, target)
-                            changes[face] = target
+                            changes[face] = self.bank.asset(source)
                     item = item.model_copy(update=changes)
                 else:
                     item = user._share_item(item, i >= p.token_start)
