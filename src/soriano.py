@@ -484,7 +484,7 @@ class Soriano:
                         notify("Seleccionando artes", n, len(style_indexes))
             notify("Descargando imágenes", 0, len(lookups))
             results = self.exporter.resolve_images(pid, lookups, workers=self.workers,
-                on_progress=(lambda i, total, card: notify("Resolviendo imágenes", i + 1, total)) if progress else None)
+                on_completed=(lambda i, total, card: notify("Resolviendo imágenes", i, total)) if progress else None)
             if prefer:
                 # A failed preferred download can fall back to the original
                 # reference; do not download another version after success.
@@ -493,7 +493,7 @@ class Soriano:
                 if fallback:
                     notify("Recuperando artes alternativos", 0, len(fallback))
                     recovered = self.exporter.resolve_images(pid, [original_lookups[j] for j in fallback],
-                        workers=self.workers, on_progress=(lambda i, total, card: notify("Recuperando artes alternativos", i + 1, total)) if progress else None)
+                        workers=self.workers, on_completed=(lambda i, total, card: notify("Recuperando artes alternativos", i, total)) if progress else None)
                     for j, result in zip(fallback, recovered):
                         results[j] = result
             for k, card, result in zip(tasks, inputs, results):
