@@ -206,7 +206,8 @@ def handler_for(app, secure_cookie=True):
                                 report = {}
                                 project = self.app.add(url=url, tokens=data.get("tokens", True), report=report,
                                     respect_printing=respect, progress=deck_progress(number) if operation else None)
-                                results.append(dict(self.app.summary(project), **report))
+                                results.append(dict(self.app.summary(project), **report,
+                                                    missing_entries=len(self.app.missing_indexes(project))))
                             except Exception as exc:
                                 errors.append(f"{url}: {exc}")
                         if data.get("text", "").strip():
@@ -215,7 +216,8 @@ def handler_for(app, secure_cookie=True):
                                 project = self.app.add(text=data["text"], name=data.get("name", "mazo"),
                                                   tokens=data.get("tokens", True), report=report, respect_printing=respect,
                                                   progress=deck_progress(total) if operation else None)
-                                results.append(dict(self.app.summary(project), **report))
+                                results.append(dict(self.app.summary(project), **report,
+                                                    missing_entries=len(self.app.missing_indexes(project))))
                             except Exception as exc:
                                 errors.append(str(exc))
                         notify("Importación finalizada", len(results)+len(errors), total)
