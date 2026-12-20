@@ -15,3 +15,10 @@ jobs:
           cache: pip
       - run: python -m pip install -r requirements-dev.txt
       - run: python -m pytest -q
+  windows-launcher:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate Windows PowerShell launcher (mocked Docker)
+        shell: powershell
+        run: .\tests\test_launcher.ps1
