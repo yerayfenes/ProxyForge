@@ -19,31 +19,43 @@ $Url = "http://127.0.0.1:8501"
 $Desktop = Join-Path $env:ProgramFiles "Docker\Docker\Docker Desktop.exe"
 
 function Invoke-Docker {
-    param([string[]]$Arguments, [int]$TimeoutSeconds = 120, [switch]$Quiet)
-    # All arguments here are fixed tokens or validated usernames.
-    # No shell interpolation and no password on the command line.
-    $opts = @{FilePath="docker.exe"; ArgumentList=$Arguments; NoNewWindow=$true; PassThru=$true}
-    if ($Quiet) {
-        $opts.RedirectStandardOutput = [IO.Path]::GetTempFileName()
-        $opts.RedirectStandardError = [IO.Path]::GetTempFileName()
-    }
+    param([string[]]$Arguments, [int]$TimeoutSeconds = 120, [switch]$Quiet,
+          [string]$Executable = "docker.exe")
+    # Start-Process -NoNewWindow/-RedirectStandard* can return a null
+    # ExitCode on Windows PowerShell. Own the native process handle directly.
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $Executable
+    # Arguments are fixed tokens or validated usernames; no shell or passwords.
+    $info.Arguments = $Arguments -join ' '
+    $info.UseShellExecute = $false
+    $info.RedirectStandardOutput = [bool]$Quiet
+    $info.RedirectStandardError = [bool]$Quiet
+    $process = New-Object System.Diagnostics.Process
+    $process.StartInfo = $info
     try {
-        $process = Start-Process @opts
-        try {
-            if (!$process.WaitForExit($TimeoutSeconds * 1000)) {
-                $process.Kill()
-                $process.WaitForExit()
-                throw "Docker command timed out: docker $($Arguments -join ' '). Check Status before retrying; use RecoverDocker if the engine is stuck."
-            }
-            if ($process.ExitCode -ne 0) {
-                throw "Docker exited with code $($process.ExitCode): docker $($Arguments -join ' ')"
-            }
-        } finally { $process.Dispose() }
-    } finally {
+        if (!$process.Start()) { throw "Could not start $Executable." }
         if ($Quiet) {
-            Remove-Item -LiteralPath $opts.RedirectStandardOutput,$opts.RedirectStandardError -Force -ErrorAction SilentlyContinue
+            # Drain both pipes asynchronously so neither can deadlock.
+            $stdout = $process.StandardOutput.ReadToEndAsync()
+            $stderr = $process.StandardError.ReadToEndAsync()
         }
-    }
+        if (!$process.WaitForExit($TimeoutSeconds * 1000)) {
+            try { $process.Kill() } catch {}
+            throw "Docker command timed out: $Executable $($Arguments -join ' ')."
+        }
+        $code = $process.ExitCode
+        if ($null -eq $code -or $code -ne 0) {
+            $detail = ""
+            if ($Quiet) {
+                $detail = ($stderr.GetAwaiter().GetResult() + " " + $stdout.GetAwaiter().GetResult()).Trim()
+            }
+            throw "Docker exited with code $code : $Executable $($Arguments -join ' '). $detail"
+        }
+        if ($Quiet) {
+            $null = $stdout.GetAwaiter().GetResult()
+            $null = $stderr.GetAwaiter().GetResult()
+        }
+    } finally { $process.Dispose() }
 }
 
 function Invoke-Compose {
@@ -61,11 +73,13 @@ function Invoke-Interactive {
 function Wait-Docker {
     $deadline = (Get-Date).AddSeconds(120)
     $started = $false
+    $lastError = ""
     do {
         try {
-            Invoke-Docker -Arguments @("info","--format","{{.ServerVersion}}") -TimeoutSeconds 5 -Quiet
+            Invoke-Docker -Arguments @("info","--format","{{.ServerVersion}}") -TimeoutSeconds 15 -Quiet
             return
         } catch {
+            $lastError = $_.Exception.Message
             if (!$started) {
                 Write-Host "Waiting for Docker Desktop..." -ForegroundColor Cyan
                 if (!(Test-Path -LiteralPath $Desktop)) { throw "Docker Desktop is not installed at $Desktop" }
@@ -77,7 +91,7 @@ function Wait-Docker {
             Start-Sleep -Seconds 3
         }
     } while ((Get-Date) -lt $deadline)
-    throw "Docker did not become ready. Run .\proxyforge.ps1 RecoverDocker."
+    throw "Docker did not become ready. Last error: $lastError Run .\proxyforge.cmd RecoverDocker if the engine is unavailable."
 }
 
 function Wait-Web {
