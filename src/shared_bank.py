@@ -7,7 +7,9 @@ from pathlib import Path
 from threading import RLock
 from uuid import uuid4
 
-from .image_bank import name_key, card_name, safe_stem, write_png
+from .image_bank import name_key
+from PIL import Image
+import shutil
 from .exporter import estimate_print_dpi
 from .models import ArtOption
 from .art_style import style_rank, option_language
@@ -33,17 +35,57 @@ class SharedBank:
         finally:
             temporary.unlink(missing_ok=True)
 
-    def asset(self, source, name):
-        source = Path(source)
-        if source.parent == self.assets:
-            return source
-        with source.open("rb") as file:
-            digest = hashlib.file_digest(file, "sha256").hexdigest()
-        # Source digest and readable name; never overwrite another version.
-        target = self.assets / (safe_stem(card_name(name)) + " [" + digest + "].png")
-        if not target.is_file():
-            write_png(source, target)
-        return target
+    def asset(self, source, name=None):
+        """One immutable blob per exact file content, regardless of card/user.
+
+        Old name-based assets remain valid. Preserve the actual encoded file
+        (including JPEG/PNG color metadata), rather than expanding JPEG to PNG.
+        """
+        source = Path(source).resolve()
+        with self.lock:
+            if source.parent == self.assets:
+                return source
+            with source.open("rb") as file:
+                digest = hashlib.file_digest(file, "sha256").hexdigest()
+            with Image.open(source) as image:
+                extension = {"PNG": ".png", "JPEG": ".jpg", "WEBP": ".webp"}.get(image.format)
+            if extension is None:
+                raise ValueError("Formato de imagen no compatible.")
+            target = self.assets / (digest + extension)
+            if target.is_file():
+                return target
+            # Reuse a matching old name+digest asset only after checking
+            # bytes: older entries sometimes converted JPEG into PNG.
+            for old in self.assets.glob("* [[]"+digest+"].png"):
+                with old.open("rb") as file:
+                    if hashlib.file_digest(file, "sha256").hexdigest() == digest:
+                        return old
+            temporary = self.assets / ("." + uuid4().hex + ".tmp")
+            try:
+                shutil.copyfile(source, temporary)
+                temporary.replace(target)
+            finally:
+                temporary.unlink(missing_ok=True)
+            return target
+
+    def upload(self, raw, extension):
+        """Store private upload bytes without registering a public variant."""
+        digest = hashlib.sha256(raw).hexdigest()
+        with self.lock:
+            target = self.assets / (digest + extension)
+            if target.is_file():
+                return target
+            for old in self.assets.glob("* [[]"+digest+"].png"):
+                with old.open("rb") as file:
+                    if hashlib.file_digest(file, "sha256").hexdigest() == digest:
+                        return old
+            temporary = self.assets / ("." + uuid4().hex + ".tmp")
+            try:
+                temporary.write_bytes(raw)
+                temporary.replace(target)
+            finally:
+                temporary.unlink(missing_ok=True)
+            return target
 
     def add(self, name, token, art, front, back=None, alias=None, option=None, manual=False):
         key = name_key(name, token)
