@@ -238,7 +238,7 @@ class Exporter:
             resolved.append(self._resolve_card(card, images_dir, unique))
         return resolved
 
-    def render_pdfs(self, deck_name: str, resolved: list[ResolvedCard]) -> list[Path]:
+    def render_pdfs(self, deck_name: str, resolved: list[ResolvedCard], progress=None) -> list[Path]:
         """Render phase: emit one PDF per finish (regular / foil).
 
         Foil entries (``DeckCard.foil``) are rendered into
@@ -285,7 +285,7 @@ class Exporter:
         deck_dir.mkdir(parents=True, exist_ok=True)
 
         if self.soriano:
-            return self._render_soriano(deck_dir, deck_name, resolved)
+            return self._render_soriano(deck_dir, deck_name, resolved, progress=progress)
 
         pdf_paths: list[Path] = []
         for foil, prefix, tag in ((False, "", "PDF"), (True, "foil_", "Foil PDF")):
@@ -328,7 +328,7 @@ class Exporter:
         return pdf_paths
 
     def _render_soriano(
-        self, deck_dir: Path, deck_name: str, resolved: list[ResolvedCard]
+        self, deck_dir: Path, deck_name: str, resolved: list[ResolvedCard], progress=None
     ) -> list[Path]:
         """One interleaved duplex PDF per finish, with identical A4 cut grids."""
         if any(r.card.sheet is not None for r in resolved):
@@ -344,6 +344,7 @@ class Exporter:
                     f"Missing back for {item.card.name}. Upload a common back or resolve its own back."
                 )
 
+        notify = progress or (lambda *args: None)
         geo = self._page_geometry()
         self._validate_soriano_geometry(geo)
         per_page = geo.cols * geo.rows
@@ -365,7 +366,9 @@ class Exporter:
             unique = list(dict.fromkeys(p for p in fronts + backs if p is not None))
             logger.info("Preparing %d unique print images with %d workers", len(unique), self.pdf_workers)
             with PdfWriter(square_corners=True, stream_path=path) as writer:
-                geometry = self._prepare_print_images(writer, unique, tone)
+                geometry = self._prepare_print_images(writer, unique, tone, progress=progress)
+                total_sheets = (len(fronts) + per_page - 1) // per_page
+                notify("Maquetando hojas a doble cara", 0, total_sheets)
                 for start in range(0, len(fronts), per_page):
                     for is_back, slots in ((False, fronts), (True, backs)):
                         ops = []
@@ -378,6 +381,8 @@ class Exporter:
                             ops.append(self._card_ops(writer, geo, image, col, row, tone, geometry))
                         ops.append(crop_marks)
                         writer.add_page(geo.page_w, geo.page_h, "\n".join(ops))
+                    notify("Maquetando hojas a doble cara", start // per_page + 1, total_sheets)
+                notify("Finalizando archivo PDF")
                 writer.save(path)
             logger.info("PDF ready: %.1f MiB in %.2fs", path.stat().st_size/1048576, time.monotonic()-started)
             paths.append(path)
@@ -947,7 +952,7 @@ class Exporter:
         rows = max(1, int((usable_h + self.card_gap_mm) // cell_h))
         return cols, rows
 
-    def _prepare_print_images(self, writer, paths, tone):
+    def _prepare_print_images(self, writer, paths, tone, progress=None):
         """Decode each source once, register images in deterministic order.
 
         Small batches bound memory even for 1200 DPI cards. Only the main
@@ -961,6 +966,8 @@ class Exporter:
                 body = _image_object_from_source(path, source, size, tone, True)
                 return bleed, zoom, size, body
 
+        notify = progress or (lambda *args: None)
+        notify("Preparando imágenes de impresión", 0, len(paths))
         geometry = {}
         with ThreadPoolExecutor(max_workers=self.pdf_workers) as pool:
             for start in range(0, len(paths), self.pdf_workers):
@@ -968,6 +975,7 @@ class Exporter:
                 for path, (bleed, zoom, size, body) in zip(batch, pool.map(prepare, batch)):
                     writer.add_prepared_image(path, body, size, tone)
                     geometry[path] = (bleed, zoom)
+                    notify("Preparando imágenes de impresión", len(geometry), len(paths))
                 if start + len(batch) == len(paths) or (start+len(batch)) % 32 == 0:
                     logger.info("Print images prepared: %d/%d", start+len(batch), len(paths))
         return geometry
