@@ -433,6 +433,28 @@ class UserLibrary:
                 self.users[name] = MultiUserSoriano(self.root / "output" / "users" / name, self.bank, strategy)
             return self.users[name]
 
+    def migrate_if_needed(self, name):
+        """Startup-safe legacy migration, to one explicitly chosen owner.
+
+        Run offline. An existing migration marker for ANY account is enough
+        to prevent the old library from being copied into a new account.
+        """
+        name = username_key(name)
+        output = self.root / "output"
+        markers = sorted((output / "users").glob("*/output/legacy-migrated.json"))
+        if markers:
+            owners = ", ".join(sorted({p.parent.parent.name for p in markers}))
+            return f"Legacy migration already completed for: {owners}. Nothing to do."
+        projects = list((output / "projects").glob("*.json"))
+        bank = output / "art_bank.json"
+        records = json.loads(bank.read_text(encoding="utf-8")) if bank.is_file() else {}
+        if not projects and not records:
+            return "No legacy projects or artwork bank to migrate."
+        if not self.accounts.exists(name):
+            raise ValueError("Create the destination account first.")
+        self.migrate_legacy(name)
+        return f"Legacy library migrated to {name}."
+
     def migrate_legacy(self, name):
         """Offline, explicit, non-destructive copy of the previous local library."""
         user = self.get(name)
