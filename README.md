@@ -239,8 +239,9 @@ MIT. Use for playtest proxies, not for selling counterfeits. Respect the artwork
 
 ### User preferences
 
-Open **Mis proyectos → Preferencias de usuario** and save changes. All six options default to on for new and existing accounts. Preferences are stored atomically under the authenticated account's output directory in `preferences.json` (or locally under `output/` for the legacy local server).
+Open **Mis proyectos → Preferencias de usuario** and save changes. Both options default to on for new and existing accounts. Preferences are stored atomically under the authenticated account's output directory in `preferences.json` (or locally under `output/` for the legacy local server).
 
-- Synchronize explicit artwork choices across your own projects (multi-user mode only). Saving the setting does not rewrite existing decks; the next explicit choice applies to matching cards. Other users, private custom-token projects and bulk style scopes are unaffected.
-- Reuse saved artwork by card identity on import (multi-user mode only). Switch off for independent selection; identical files still deduplicate in the immutable shared bank, and manually selecting a stored variant remains possible.
-- Search for the preferred style on import, automatically recover missing ordinary-card images, add tokens by default, and automatically download generated PDFs. These options work in both server modes. Manual searches and the per-import token checkbox remain available. The legacy local bank retains its existing shared-name artwork behavior to avoid changing or overwriting saved files.
+- Use the same artwork across your projects (multi-user mode only): when enabled, reuse the saved art by card identity on import and synchronize explicit art choices across your own decks. When disabled, select new art according to the import mode and keep manual selections independent. Identical files still deduplicate in the immutable shared bank. Saving the setting does not rewrite existing decks; other users, private custom-token projects and bulk style scopes are unaffected.
+- Automatically download generated PDFs (both server modes).
+
+The existing **Importar mazos** controls determine preferred style versus original printing and whether to add tokens (checked by default). Missing-image recovery runs automatically. These are not duplicated in user preferences. The legacy local bank retains its existing shared-name artwork behavior to avoid changing or overwriting saved files.

@@ -85,7 +85,7 @@ def test_separate_choices_and_style_scopes(tmp_path):
 def test_user_preferences_sync_and_independent_art(tmp_path):
     lib = library(tmp_path)
     alice, bob = lib.get("alice"), lib.get("bob")
-    assert all(alice.preferences.values())
+    assert alice.preferences == {"sync_art_across_projects": True, "auto_download_pdf": True}
     alice.set_style_preference({"source": "Classic Artist", "frame": "standard"})
     a = alice.add(text="2 Bolt", tokens=False)
     another = alice.add(text="1 Bolt", tokens=False)
@@ -97,7 +97,7 @@ def test_user_preferences_sync_and_independent_art(tmp_path):
     assert alice.get(another.id).resolved[0].front_path == new
     assert alice.get(a.id).resolved[0].card.quantity == 2
     assert bob.get(b.id).resolved[0].front_path == old
-    alice.set_preferences({"sync_art_across_projects": False, "reuse_saved_art": False})
+    alice.set_preferences({"sync_art_across_projects": False})
     # Explicit selection of an already stored variant follows the same scope.
     classic = next(r for r in lib.bank.variants("Bolt") if r["path"] == str(old))
     alice.change_card(alice.get(a.id), 0, {"shared_art": classic["id"]})
@@ -109,10 +109,10 @@ def test_user_preferences_sync_and_independent_art(tmp_path):
     assert alice.get(a.id).resolved[0].front_path == old
     assert all(bob.preferences.values())
     with pytest.raises(ValueError):
-        alice.set_preferences({"auto_style": "false"})
+        alice.set_preferences({"auto_download_pdf": "false"})
     reopened = UserLibrary(tmp_path, ArtStrategy)
     assert not reopened.get("alice").preferences["sync_art_across_projects"]
-    assert not reopened.get("alice").preferences["reuse_saved_art"]
+    assert set(reopened.get("alice").preferences) == {"sync_art_across_projects", "auto_download_pdf"}
     assert all(reopened.get("bob").preferences.values())
 
 

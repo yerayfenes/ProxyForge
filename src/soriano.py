@@ -32,10 +32,6 @@ from .tokens import discover_tokens, custom_token_name, parse_token_list, pair_t
 
 DEFAULT_PREFERENCES = {
     "sync_art_across_projects": True,
-    "reuse_saved_art": True,
-    "auto_style": True,
-    "auto_recover_missing": True,
-    "auto_add_tokens": True,
     "auto_download_pdf": True,
 }
 
@@ -113,7 +109,7 @@ class Soriano:
         except (OSError, ValueError):
             pass
         if not self.independent_art:
-            self.preferences.update(sync_art_across_projects=True, reuse_saved_art=True)
+            self.preferences["sync_art_across_projects"] = True
         logging.info("Checking shared artwork bank and saved projects…")
         self.migrate_name_bank()
         logging.info("Artwork bank ready (%d records)", len(self.selections))
@@ -166,8 +162,7 @@ class Soriano:
         if not isinstance(data, dict) or any(
                 k not in DEFAULT_PREFERENCES or type(v) is not bool for k, v in data.items()):
             raise ValueError("Preferencias no válidas: utiliza valores booleanos.")
-        if not self.independent_art and any(
-                data.get(k) is False for k in ("sync_art_across_projects", "reuse_saved_art")):
+        if not self.independent_art and data.get("sync_art_across_projects") is False:
             raise ValueError("Los artes independientes requieren el banco multiusuario.")
         updated = {**self.preferences, **data}
         tmp = self.preferences_path.with_name("." + uuid4().hex + ".tmp")
@@ -503,7 +498,7 @@ class Soriano:
             if prefetch:
                 prefetch(lookups)
             prefer = getattr(self.strategy, "preferred_new_card", None)
-            if prefer and (self.preferences["auto_style"] or respect_printing):
+            if prefer:
                 # The canonical bank was checked before building these tasks.
                 # Select a style before downloading, not via a second pass.
                 eligible = [j for j, (k, c) in enumerate(zip(tasks, lookups))
@@ -523,8 +518,6 @@ class Soriano:
                             else:
                                 lookups[j] = candidate
                             notify("Comprobando ediciones originales", n, len(eligible))
-                if not self.preferences["auto_style"]:
-                    style_indexes = []
                 notify("Buscando ediciones y artes compatibles")
                 if style_indexes and prime:
                     prime([lookups[j].name for j in style_indexes])
@@ -535,7 +528,7 @@ class Soriano:
             notify("Descargando imágenes", 0, len(lookups))
             results = self.exporter.resolve_images(pid, lookups, workers=self.workers,
                 on_completed=(lambda i, total, card: notify("Resolviendo imágenes", i, total)) if progress else None)
-            if prefer and (self.preferences["auto_style"] or respect_printing):
+            if prefer:
                 # A failed preferred download can fall back to the original
                 # reference; do not download another version after success.
                 fallback = [j for j in eligible if not self.valid(results[j].front_path)
@@ -744,9 +737,7 @@ class Soriano:
                     common_back=self.common_back_name(p.common_back), common_back_padding=padding.get(p.common_back), entries=entries,
                     token_list=self.token_list(p) if p.kind == "deck" else [])
 
-    def add(self, url="", text="", name="mazo", tokens=None, report=None, respect_printing=False, progress=None):
-        if tokens is None:
-            tokens = self.preferences["auto_add_tokens"]
+    def add(self, url="", text="", name="mazo", tokens=True, report=None, respect_printing=False, progress=None):
         notify = progress or (lambda *args: None)
         notify("Leyendo lista del mazo")
         if url.strip():
@@ -779,8 +770,6 @@ class Soriano:
         # The primary resolver already tries the preferred art and original
         # printing. Only query full galleries for unresolved ordinary cards.
         # Never replace good images, manual uploads, or mix physical DFCs.
-        if not self.preferences["auto_recover_missing"]:
-            return p
         missing = [i for i in self.missing_indexes(p)
                    if i < p.token_start and not p.resolved[i].card.requires_back
                    and not p.resolved[i].card.back_name

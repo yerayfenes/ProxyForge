@@ -2,15 +2,13 @@
 const $ = id => document.getElementById(id);
 let projects = [], selected = new Set(), current = null, showTokens = false;
 let multiuser=false;
-let preferences={sync_art_across_projects:true,reuse_saved_art:true,auto_style:true,auto_recover_missing:true,auto_add_tokens:true,auto_download_pdf:true};
-const preferenceFields={sync_art_across_projects:"pref-sync-art",reuse_saved_art:"pref-reuse-art",auto_style:"pref-auto-style",auto_recover_missing:"pref-auto-recover",auto_add_tokens:"pref-auto-tokens",auto_download_pdf:"pref-auto-pdf"};
+let preferences={sync_art_across_projects:true,auto_download_pdf:true};
+const preferenceFields={sync_art_across_projects:"pref-sync-art",auto_download_pdf:"pref-auto-pdf"};
 function displayPreferences(saved){
   preferences=saved;
   for(const [key,id] of Object.entries(preferenceFields))$(id).checked=saved[key]===true;
   $("independent-art-preferences").hidden=!multiuser;
-  $("tokens").checked=saved.auto_add_tokens;
-  $("import-art-help").textContent=(saved.reuse_saved_art?"Se reutilizan primero las imágenes guardadas. ":"No se priorizan imágenes guardadas por nombre. ")+(saved.auto_style?"Las nuevas cartas siguen la opción elegida.":"La búsqueda de estilo está desactivada; se respeta la edición si se solicita.");
-  $("import-recovery-help").textContent=saved.auto_recover_missing?"La recuperación de imágenes faltantes es automática. Puedes consultar otras versiones desde cada carta.":"La recuperación adicional está desactivada. Puedes consultar versiones o reintentar faltantes manualmente.";
+  $("import-art-help").textContent=saved.sync_art_across_projects?"Se reutilizan primero las imágenes guardadas. Si falta una, se busca según esta opción.":"Cada mazo sigue la edición o el estilo elegido, sin imponer el arte de otro proyecto. Los archivos idénticos siguen compartiéndose.";
 }
 
 let artIndex = null, artFace = "front", artOffset = 0, busy = false, missingOnly = false, stopScan = false, bestOption = null;

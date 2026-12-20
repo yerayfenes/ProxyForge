@@ -125,7 +125,7 @@ class MultiUserSoriano(Soriano):
         return best["key"], best
 
     def apply_item(self, item, token=False):
-        if not self.preferences["reuse_saved_art"]:
+        if not self.preferences["sync_art_across_projects"]:
             return item
         # Existing artwork belongs to this project, not to the current
         # personal preference or another user's selection.
@@ -217,7 +217,7 @@ class MultiUserSoriano(Soriano):
         return self._share_item(result, token)
 
     def recovery_choice(self, name, token=False):
-        return super().recovery_choice(name, token) if self.preferences["reuse_saved_art"] else {}
+        return super().recovery_choice(name, token) if self.preferences["sync_art_across_projects"] else {}
 
     def publish_recovered(self, p, i, item):
         record = self.publish(item, False, manual=False, replace=True)

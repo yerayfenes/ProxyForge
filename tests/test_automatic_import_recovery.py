@@ -70,18 +70,15 @@ def test_recovery_failure_preserves_imported_project(tmp_path):
     assert len(app.store.list()) == 1
 
 
-@pytest.mark.parametrize("multiuser", [False, True])
-def test_opt_out_of_automatic_recovery(tmp_path, multiuser):
+def test_automatic_recovery_with_independent_art(tmp_path):
     strategy = Recovery()
-    if multiuser:
-        lib = UserLibrary(tmp_path, lambda: strategy)
-        lib.accounts.set_password("alice", "long password alice")
-        app = lib.get("alice")
-    else:
-        app = Soriano(tmp_path, strategy)
-    app.set_preferences({"auto_recover_missing": False, "auto_add_tokens": False})
-    p = app.add(text="1 Island")
-    assert app.missing_indexes(p) == [0]
-    assert strategy.searches == []
-    app.scan_batch(p, [0], best=True)
-    assert app.missing_indexes(p) == []
+    lib = UserLibrary(tmp_path, lambda: strategy)
+    lib.accounts.set_password("alice", "long password alice")
+    app = lib.get("alice")
+    first = app.add(text="1 Island", tokens=False)
+    assert app.missing_indexes(first) == []
+    app.set_preferences({"sync_art_across_projects": False})
+    second = app.add(text="1 Island", tokens=False)
+    assert app.missing_indexes(second) == []
+    assert second.resolved[0].card.art == "mpc:working"
+    assert first.resolved[0].front_path == second.resolved[0].front_path
