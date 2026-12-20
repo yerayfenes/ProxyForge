@@ -20,17 +20,51 @@ async function api(path, body) {
   return result;
 }
 function status(text, error=false) {
-  $("status").textContent = text; $("status").className = error ? "error" : "";
+  $("status").textContent = text; $("status").className = text ? "notice "+(error ? "notice-error" : "notice-info") : "";
+  $("status").hidden=!text;
 }
-async function run(fn, message="Procesando…") {
+async function run(fn, message="Procesando…", blocking=false) {
   if (busy) return;
   busy = true;
   const buttons = [...document.querySelectorAll("button:not(:disabled)")].filter(b=>b.id!=="scan-stop" && b.id!=="close-art");
   buttons.forEach(b => b.disabled = true);
   status(message);
-  try { await fn(); status(""); }
-  catch(e) { status(e.message, true); if ($("art-dialog").open) $("art-status").textContent=e.message; }
-  finally { busy = false; buttons.forEach(b => b.disabled = false); }
+  const dialog=$("operation-dialog");
+  if(blocking){$("operation-title").textContent=message;setOperationProgress("Preparando operación");dialog.showModal();document.body.classList.add("operation-active");}
+  try { const result=await fn(); status(""); return result===undefined?true:result; }
+  catch(e) { status(e.message, true); if ($("art-dialog").open) $("art-status").textContent=e.message; return false; }
+  finally { if(blocking){dialog.close();document.body.classList.remove("operation-active");} busy = false; buttons.forEach(b => b.disabled = false); }
+}
+function setOperationProgress(stage,done=0,total=0){
+  $("operation-stage").textContent=stage;
+  const bar=$("operation-progress");
+  if(total>0){
+    bar.max=total;bar.value=Math.min(total,Math.max(0,done));
+    $("operation-count").textContent=done+" de "+total+" · "+Math.round(100*done/total)+" % de esta fase";
+  }else{
+    bar.removeAttribute("value");bar.max=1;
+    $("operation-count").textContent="Procesando esta fase…";
+  }
+}
+$("operation-dialog").addEventListener("cancel",e=>e.preventDefault());
+window.addEventListener("beforeunload",e=>{if($("operation-dialog").open){e.preventDefault();e.returnValue="";}});
+async function trackedRequest(path,body){
+  const operation=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,"0")).join("");
+  let active=true,timer;
+  const poll=async()=>{
+    if(!active)return;
+    try{
+      const response=await fetch("/api/progress/"+operation,{cache:"no-store"});
+      if(response.ok){
+        const p=await response.json();
+        if(active)setOperationProgress(p.stage,p.done,p.total);
+      }
+    }catch(e){if(active)$("operation-count").textContent="Reconectando con el servidor…";}
+    finally{if(active)timer=setTimeout(poll,700);}
+  };
+  timer=setTimeout(poll,150);
+  try{return await api(path,{...body,operation});}
+  finally{active=false;clearTimeout(timer);}
 }
 function invalidate() { $("download").hidden = true; $("download").removeAttribute("href"); }
 function drawProjects() {
@@ -215,6 +249,7 @@ async function scanProjects(ids,fresh,best,scope=null){
         if(stopScan)break outer;
         const batch=entries.slice(i,i+24);
         $("scan-status").textContent=done+"/"+total+" · "+name+" · buscando "+batch.length+" referencias en paralelo";
+        if($("operation-dialog").open)setOperationProgress("Consultando catálogo · "+name,done,total);
         try{
           const r=await api("/api/projects/"+id+"/scan-batch",{indexes:batch.map(c=>c.index),fresh,best,reset});
           reset=false;
@@ -222,6 +257,7 @@ async function scanProjects(ids,fresh,best,scope=null){
           for(const error of r.errors)console.warn(error);
         }catch(e){errors+=batch.length;console.warn(name,e);}
         done+=batch.length;bar.value=done;
+        if($("operation-dialog").open)setOperationProgress("Consultando catálogo · "+name,done,total);
       }
     }
   }finally{
@@ -297,7 +333,9 @@ $("custom-same-back").onclick=()=>run(async()=>{await changeCard(artIndex,{back_
 $("custom-common-back").onclick=()=>run(async()=>{await changeCard(artIndex,{back_mode:"common"});$("art-dialog").close();},"Guardando reverso…");
 $("import").onclick=()=>run(async()=>{
   const urls=$("urls").value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean);
-  const r=await api("/api/import",{urls,text:$("decktext").value,name:$("name").value,tokens:$("tokens").checked});
+  if(!urls.length&&!$("decktext").value.trim())throw new Error("Introduce un enlace o una lista de cartas.");
+  const r=await trackedRequest("/api/import",{urls,text:$("decktext").value,name:$("name").value,tokens:$("tokens").checked,respect_printing:$("import-art-mode").value==="printing"});
+  setOperationProgress("Actualizando biblioteca y vistas previas");
   for(const p of r.projects)selected.add(p.id);
   invalidate();await refresh();
   const reused=r.projects.reduce((n,p)=>n+p.reused_entries,0), missing=r.projects.reduce((n,p)=>n+p.unique_missing_faces,0);
@@ -305,17 +343,20 @@ $("import").onclick=()=>run(async()=>{
   if(r.projects.length){await openProject(r.projects.at(-1).id);const scope=Object.fromEntries(r.projects.map(p=>[p.id,p.new_indexes]));const ids=r.projects.filter(p=>p.new_indexes.length).map(p=>p.id);if($("scan-import").checked&&ids.length)await scanProjects(ids,false,$("best-import").checked,scope);}
   if(r.errors.length)throw new Error(r.errors.join("\n"));
   $("urls").value="";$("decktext").value="";
-},"Importando mazos, fichas e imágenes…");
-$("generate").onclick=()=>run(async()=>{
+},"Importando mazos",true);
+$("generate").onclick=async()=>{
+const ready=await run(async()=>{
   if(!selected.size)throw new Error("Selecciona al menos un mazo.");
   invalidate();
-  const r=await api("/api/order",{ids:projects.filter(p=>selected.has(p.id)).map(p=>p.id)});
+  const r=await trackedRequest("/api/order",{ids:projects.filter(p=>selected.has(p.id)).map(p=>p.id)});
   const link=$("download");
   link.href=r.url;link.download="pedido_soriano.pdf";link.hidden=false;
   // Same-origin attachment: let the browser stream it to disk, not a JS
   // Blob holding hundreds of MB. Keep the link for blocked auto-downloads.
-  link.click();
-},"Generando PDF para Soriano…");
+  return true;
+},"Generando PDF para Soriano",true);
+if(ready){$("download").click();status("PDF listo. Si no se descarga automáticamente, pulsa Descargar PDF de nuevo.");}
+};
 $("rename").onclick=()=>run(()=>update("",{name:$("project-name").value}),"Guardando…");
 $("back").onchange=()=>run(()=>update("",{common_back:$("back").value}),"Guardando reverso…");
 $("upload").onchange=()=>run(async()=>{const f=$("upload").files[0];if(f)await update("",{image:await encodeFile(f)});$("upload").value="";},"Guardando reverso…");
