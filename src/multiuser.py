@@ -20,6 +20,8 @@ from .strategies.local import LocalStrategy
 
 
 class MultiUserSoriano(Soriano):
+    independent_art = True
+
     def __init__(self, root, bank, strategy=None):
         self.shared = bank
         self.request_lock = RLock()
@@ -123,6 +125,8 @@ class MultiUserSoriano(Soriano):
         return best["key"], best
 
     def apply_item(self, item, token=False):
+        if not self.preferences["reuse_saved_art"]:
+            return item
         # Existing artwork belongs to this project, not to the current
         # personal preference or another user's selection.
         updated = super().apply_item(item, token)
@@ -212,6 +216,45 @@ class MultiUserSoriano(Soriano):
         result = super().resolve_with_bank(pid, item, token, resolver)
         return self._share_item(result, token)
 
+    def recovery_choice(self, name, token=False):
+        return super().recovery_choice(name, token) if self.preferences["reuse_saved_art"] else {}
+
+    def publish_recovered(self, p, i, item):
+        record = self.publish(item, False, manual=False, replace=True)
+        if record:
+            self._apply_record(p, i, "front", record)
+
+    def sync_across_projects(self, p, record):
+        """Apply an explicit choice to matching faces in this account only.
+
+        Never rewrite another user's files, private custom-token projects,
+        or mix single-faced artwork with an official two-faced printing.
+        """
+        if not self.preferences["sync_art_across_projects"]:
+            return
+        if self.record_language(record) in ("foreign", "textless"):
+            return
+        pair = bool(record.get("back_path"))
+        for project in [p, *[other for other in self.store.list() if other.id != p.id]]:
+            if project.kind == "custom_tokens":
+                continue
+            changed = False
+            for i, item in enumerate(project.resolved):
+                token = i >= project.token_start
+                card = item.card
+                if pair != bool(card.requires_back):
+                    continue
+                updated = item
+                if name_key(card.name, token) == record["key"]:
+                    updated = self._use(updated, record, "front")
+                if not pair and card.back_name and name_key(card.back_name, token) == record["key"]:
+                    updated = self._use(updated, record, "back")
+                if updated != item:
+                    project.resolved[i] = updated
+                    changed = True
+            if changed and project.id != p.id:
+                self.store.save(project)
+
     def sync_selection(self, p, item, face, manual=True):
         if p.kind == "custom_tokens":
             self.store.save(p)
@@ -220,6 +263,8 @@ class MultiUserSoriano(Soriano):
         record = self.publish(item, i >= p.token_start, face, manual, replace=True)
         if record:
             self._apply_record(p, i, face, record)
+            if manual:
+                self.sync_across_projects(p, record)
         self.save_selections()
         self.store.save(p)
         self.cleanup_bank()
@@ -263,12 +308,14 @@ class MultiUserSoriano(Soriano):
                            "image_url": "/api/shared-art/" + record["id"]})
         return result
 
-    def select_shared(self, p, i, face, identifier):
+    def select_shared(self, p, i, face, identifier, sync=True):
         record = next((r for r in self.shared_options(p, i, face) if r["id"] == identifier), None)
         if record is None:
             raise ValueError("El arte no corresponde a esta carta o cara.")
         self._apply_record(p, i, face, record)
         self.selections[record["key"]] = record
+        if sync:
+            self.sync_across_projects(p, record)
         self.save_selections()
         self.store.save(p)
         return p
@@ -310,13 +357,15 @@ class MultiUserSoriano(Soriano):
 
     def change_card(self, p, i, data):
         if "shared_art" in data:
-            return self.select_shared(p, i, data.get("face", "front"), data["shared_art"])
+            return self.select_shared(p, i, data.get("face", "front"), data["shared_art"],
+                                      sync=not data.get("automatic", False))
         if "art" in data:
             face = data.get("face", "front")
             marker = data["art"]
             for record in self.shared_options(p, i, face):
                 if isinstance(marker, str) and marker and not marker.startswith("file:") and (record.get("art") or "").removeprefix("scryfall:") == marker.removeprefix("scryfall:"):
-                    return self.select_shared(p, i, face, record["id"])
+                    return self.select_shared(p, i, face, record["id"],
+                                              sync=not data.get("automatic", False))
         return super().change_card(p, i, data)
 
     def replace_token_list(self, p, text):
@@ -372,7 +421,7 @@ class MultiUserSoriano(Soriano):
                 if Path(record["path"]) == p.resolved[i].front_path:
                     report["unchanged"] += 1
                 else:
-                    self.select_shared(p, i, "front", record["id"])
+                    self.select_shared(p, i, "front", record["id"], sync=False)
                     report["replaced"] += 1
             else:
                 unresolved.append(i)

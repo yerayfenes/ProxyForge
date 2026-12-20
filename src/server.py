@@ -125,6 +125,8 @@ def handler_for(app, secure_cookie=True):
                               query.get("face", ["front"])[0]))
                 elif parts == ["api", "projects"]:
                     self.json([self.app.summary(p) for p in self.app.store.list()])
+                elif parts == ["api", "preferences"]:
+                    self.json(self.app.preferences)
                 elif parts == ["api", "art-style"]:
                     self.json(self.app.art_style)
                 elif parts == ["api", "backs"]:
@@ -192,7 +194,9 @@ def handler_for(app, secure_cookie=True):
                 # Serialize heavy mutations globally to bound RAM/API usage; other
                 # users can still browse their own projects and download PDFs.
                 with state_lock, (self.app.request_lock if multi else nullcontext()):
-                    if parts == ["api", "art-style"]:
+                    if parts == ["api", "preferences"]:
+                        self.json(self.app.set_preferences(data))
+                    elif parts == ["api", "art-style"]:
                         self.json(self.app.set_style_preference(data))
                     elif parts == ["api", "import"]:
                         results, errors = [], []
@@ -204,7 +208,7 @@ def handler_for(app, secure_cookie=True):
                         for number, url in enumerate(urls, 1):
                             try:
                                 report = {}
-                                project = self.app.add(url=url, tokens=data.get("tokens", True), report=report,
+                                project = self.app.add(url=url, tokens=data.get("tokens"), report=report,
                                     respect_printing=respect, progress=deck_progress(number) if operation else None)
                                 results.append(dict(self.app.summary(project), **report,
                                                     missing_entries=len(self.app.missing_indexes(project))))
@@ -214,7 +218,7 @@ def handler_for(app, secure_cookie=True):
                             try:
                                 report = {}
                                 project = self.app.add(text=data["text"], name=data.get("name", "mazo"),
-                                                  tokens=data.get("tokens", True), report=report, respect_printing=respect,
+                                                  tokens=data.get("tokens"), report=report, respect_printing=respect,
                                                   progress=deck_progress(total) if operation else None)
                                 results.append(dict(self.app.summary(project), **report,
                                                     missing_entries=len(self.app.missing_indexes(project))))

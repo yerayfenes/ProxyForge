@@ -82,6 +82,40 @@ def test_separate_choices_and_style_scopes(tmp_path):
     assert reopened.get("bob").get(b.id).resolved[0].front_path == new
 
 
+def test_user_preferences_sync_and_independent_art(tmp_path):
+    lib = library(tmp_path)
+    alice, bob = lib.get("alice"), lib.get("bob")
+    assert all(alice.preferences.values())
+    alice.set_style_preference({"source": "Classic Artist", "frame": "standard"})
+    a = alice.add(text="2 Bolt", tokens=False)
+    another = alice.add(text="1 Bolt", tokens=False)
+    b = bob.add(text="1 Bolt", tokens=False)
+    old = a.resolved[0].front_path
+    alice.change_card(a, 0, {"art": "mpc:fullart123"})
+    new = alice.get(a.id).resolved[0].front_path
+    assert new != old
+    assert alice.get(another.id).resolved[0].front_path == new
+    assert alice.get(a.id).resolved[0].card.quantity == 2
+    assert bob.get(b.id).resolved[0].front_path == old
+    alice.set_preferences({"sync_art_across_projects": False, "reuse_saved_art": False})
+    # Explicit selection of an already stored variant follows the same scope.
+    classic = next(r for r in lib.bank.variants("Bolt") if r["path"] == str(old))
+    alice.change_card(alice.get(a.id), 0, {"shared_art": classic["id"]})
+    assert alice.get(a.id).resolved[0].front_path == old
+    assert alice.get(another.id).resolved[0].front_path == new
+    alice.set_style_preference({"source": "New Artist", "frame": "full-art"})
+    c = alice.add(text="1 Bolt", tokens=False)
+    assert c.resolved[0].front_path == new
+    assert alice.get(a.id).resolved[0].front_path == old
+    assert all(bob.preferences.values())
+    with pytest.raises(ValueError):
+        alice.set_preferences({"auto_style": "false"})
+    reopened = UserLibrary(tmp_path, ArtStrategy)
+    assert not reopened.get("alice").preferences["sync_art_across_projects"]
+    assert not reopened.get("alice").preferences["reuse_saved_art"]
+    assert all(reopened.get("bob").preferences.values())
+
+
 def test_shared_variants_preserve_token_rules_identity_and_dfc(tmp_path):
     lib = library(tmp_path)
     a = lib.get("alice")
@@ -153,12 +187,16 @@ def test_http_authentication_and_cross_account_access(tmp_path):
         return value.split(";")[0]
     try:
         assert b"Iniciar sesi" in request("/")[0]
-        for path in ("/api/projects", "/api/art-style", "/api/projects/"+a.id,
+        for path in ("/api/projects", "/api/art-style", "/api/preferences", "/api/projects/"+a.id,
                      "/api/pdf/"+private_pdf.parent.name, "/api/shared-art/"+next(iter(lib.bank.records))):
             with pytest.raises(HTTPError) as error:
                 request(path)
             assert error.value.code == 401
         ca,cb = login("alice"),login("bob")
+        assert all(json.loads(request("/api/preferences",cookie=ca)[0]).values())
+        request("/api/preferences", {"auto_download_pdf": False}, cb)
+        assert not json.loads(request("/api/preferences",cookie=cb)[0])["auto_download_pdf"]
+        assert json.loads(request("/api/preferences",cookie=ca)[0])["auto_download_pdf"]
         assert json.loads(request("/api/me",cookie=ca)[0])["username"]=="alice"
         assert [x["id"] for x in json.loads(request("/api/projects",cookie=cb)[0])] == [b.id]
         for path,data in [

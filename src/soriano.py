@@ -30,7 +30,21 @@ from .strategies.mtg import MTGStrategy, _parse_card_reference, _collector_key
 from .tokens import discover_tokens, custom_token_name, parse_token_list, pair_token_entries
 
 
+DEFAULT_PREFERENCES = {
+    "sync_art_across_projects": True,
+    "reuse_saved_art": True,
+    "auto_style": True,
+    "auto_recover_missing": True,
+    "auto_add_tokens": True,
+    "auto_download_pdf": True,
+}
+
+
 class Soriano:
+    # The legacy local name bank has mutable filenames. Independent artwork
+    # is supported by the immutable multi-user bank, not by the legacy bank.
+    independent_art = False
+
     def __init__(self, root: Path = Path("."), strategy=None):
         self.root = root
         # Bounded parallel I/O; no CPU-count-sized flood of remote API calls.
@@ -89,6 +103,17 @@ class Soriano:
                 self.art_style = validate_style(saved)
         except (OSError, ValueError):
             pass
+        self.preferences_path = self.output / "preferences.json"
+        self.preferences = dict(DEFAULT_PREFERENCES)
+        try:
+            saved = json.loads(self.preferences_path.read_text(encoding="utf-8"))
+            if isinstance(saved, dict):
+                self.preferences.update({k: v for k, v in saved.items()
+                                         if k in DEFAULT_PREFERENCES and type(v) is bool})
+        except (OSError, ValueError):
+            pass
+        if not self.independent_art:
+            self.preferences.update(sync_art_across_projects=True, reuse_saved_art=True)
         logging.info("Checking shared artwork bank and saved projects…")
         self.migrate_name_bank()
         logging.info("Artwork bank ready (%d records)", len(self.selections))
@@ -136,6 +161,29 @@ class Soriano:
         tmp.write_text(json.dumps(self.art_style, ensure_ascii=False), encoding="utf-8")
         tmp.replace(self.style_path)
         return self.art_style
+
+    def set_preferences(self, data):
+        if not isinstance(data, dict) or any(
+                k not in DEFAULT_PREFERENCES or type(v) is not bool for k, v in data.items()):
+            raise ValueError("Preferencias no válidas: utiliza valores booleanos.")
+        if not self.independent_art and any(
+                data.get(k) is False for k in ("sync_art_across_projects", "reuse_saved_art")):
+            raise ValueError("Los artes independientes requieren el banco multiusuario.")
+        updated = {**self.preferences, **data}
+        tmp = self.preferences_path.with_name("." + uuid4().hex + ".tmp")
+        try:
+            tmp.write_text(json.dumps(updated, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self.preferences_path)
+        finally:
+            tmp.unlink(missing_ok=True)
+        self.preferences = updated
+        return dict(updated)
+
+    def recovery_choice(self, name, token=False):
+        return self.selections.get(name_key(name, token), {})
+
+    def publish_recovered(self, p, i, item):
+        self.publish(item, False, manual=False, replace=True)
 
     def resolve_entry(self, pid, card):
         result = self.exporter.resolve_images(pid, [self.lookup_card(card)])[0]
@@ -455,7 +503,7 @@ class Soriano:
             if prefetch:
                 prefetch(lookups)
             prefer = getattr(self.strategy, "preferred_new_card", None)
-            if prefer:
+            if prefer and (self.preferences["auto_style"] or respect_printing):
                 # The canonical bank was checked before building these tasks.
                 # Select a style before downloading, not via a second pass.
                 eligible = [j for j, (k, c) in enumerate(zip(tasks, lookups))
@@ -475,6 +523,8 @@ class Soriano:
                             else:
                                 lookups[j] = candidate
                             notify("Comprobando ediciones originales", n, len(eligible))
+                if not self.preferences["auto_style"]:
+                    style_indexes = []
                 notify("Buscando ediciones y artes compatibles")
                 if style_indexes and prime:
                     prime([lookups[j].name for j in style_indexes])
@@ -485,7 +535,7 @@ class Soriano:
             notify("Descargando imágenes", 0, len(lookups))
             results = self.exporter.resolve_images(pid, lookups, workers=self.workers,
                 on_completed=(lambda i, total, card: notify("Resolviendo imágenes", i, total)) if progress else None)
-            if prefer:
+            if prefer and (self.preferences["auto_style"] or respect_printing):
                 # A failed preferred download can fall back to the original
                 # reference; do not download another version after success.
                 fallback = [j for j in eligible if not self.valid(results[j].front_path)
@@ -694,7 +744,9 @@ class Soriano:
                     common_back=self.common_back_name(p.common_back), common_back_padding=padding.get(p.common_back), entries=entries,
                     token_list=self.token_list(p) if p.kind == "deck" else [])
 
-    def add(self, url="", text="", name="mazo", tokens=True, report=None, respect_printing=False, progress=None):
+    def add(self, url="", text="", name="mazo", tokens=None, report=None, respect_printing=False, progress=None):
+        if tokens is None:
+            tokens = self.preferences["auto_add_tokens"]
         notify = progress or (lambda *args: None)
         notify("Leyendo lista del mazo")
         if url.strip():
@@ -727,6 +779,8 @@ class Soriano:
         # The primary resolver already tries the preferred art and original
         # printing. Only query full galleries for unresolved ordinary cards.
         # Never replace good images, manual uploads, or mix physical DFCs.
+        if not self.preferences["auto_recover_missing"]:
+            return p
         missing = [i for i in self.missing_indexes(p)
                    if i < p.token_start and not p.resolved[i].card.requires_back
                    and not p.resolved[i].card.back_name
@@ -1251,7 +1305,7 @@ class Soriano:
                 item = p.resolved[i]
                 card = item.card
                 k = name_key(card.name)
-                choice = self.selections.get(k, {})
+                choice = self.recovery_choice(card.name)
                 if i >= p.token_start or card.requires_back or card.back_name or choice.get("manual") or (card.art or "").startswith("file:"):
                     continue
                 if self.valid(item.front_path) or self.valid(choice.get("path")):
@@ -1282,7 +1336,7 @@ class Soriano:
                     if (not result.card.requires_back and self.valid(result.front_path)
                             and (estimate_print_dpi(result.front_path) or 0) > dpi):
                         item = result.model_copy(update={"card": self.restore_reference(card, result.card)})
-                        self.publish(item, False, manual=False, replace=True)
+                        self.publish_recovered(p, i, item)
                     elif len(arts) > 1:
                         remaining.append((i, dpi, card, arts[1:]))
                 pending = remaining
@@ -1409,7 +1463,7 @@ class Soriano:
         # Discover both faces of paired ordinary tokens, too.
         if card.back_name and not card.requires_back and not custom_token_name(card.back_name):
             self.lookup_arts(self.lookup_name(card, "back"), fresh)
-        choice = self.selections.get(name_key(card.name, i >= p.token_start), {})
+        choice = self.recovery_choice(card.name, i >= p.token_start)
         if best and i < p.token_start and not card.requires_back and not choice.get("manual") and not (card.art or "").startswith("file:") and not self.valid(item.front_path) and not self.valid(choice.get("path")):
             current_dpi = estimate_print_dpi(item.front_path) if item.front_path and item.front_path.is_file() else 0
             for option in sorted(options, key=lambda o: style_rank(o, self.art_style), reverse=True):

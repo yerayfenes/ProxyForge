@@ -2,6 +2,17 @@
 const $ = id => document.getElementById(id);
 let projects = [], selected = new Set(), current = null, showTokens = false;
 let multiuser=false;
+let preferences={sync_art_across_projects:true,reuse_saved_art:true,auto_style:true,auto_recover_missing:true,auto_add_tokens:true,auto_download_pdf:true};
+const preferenceFields={sync_art_across_projects:"pref-sync-art",reuse_saved_art:"pref-reuse-art",auto_style:"pref-auto-style",auto_recover_missing:"pref-auto-recover",auto_add_tokens:"pref-auto-tokens",auto_download_pdf:"pref-auto-pdf"};
+function displayPreferences(saved){
+  preferences=saved;
+  for(const [key,id] of Object.entries(preferenceFields))$(id).checked=saved[key]===true;
+  $("independent-art-preferences").hidden=!multiuser;
+  $("tokens").checked=saved.auto_add_tokens;
+  $("import-art-help").textContent=(saved.reuse_saved_art?"Se reutilizan primero las imágenes guardadas. ":"No se priorizan imágenes guardadas por nombre. ")+(saved.auto_style?"Las nuevas cartas siguen la opción elegida.":"La búsqueda de estilo está desactivada; se respeta la edición si se solicita.");
+  $("import-recovery-help").textContent=saved.auto_recover_missing?"La recuperación de imágenes faltantes es automática. Puedes consultar otras versiones desde cada carta.":"La recuperación adicional está desactivada. Puedes consultar versiones o reintentar faltantes manualmente.";
+}
+
 let artIndex = null, artFace = "front", artOffset = 0, busy = false, missingOnly = false, stopScan = false, bestOption = null;
 
 function el(tag, text, cls) {
@@ -355,7 +366,7 @@ const ready=await run(async()=>{
   // Blob holding hundreds of MB. Keep the link for blocked auto-downloads.
   return true;
 },"Generando PDF para Soriano",true);
-if(ready){$("download").click();status("PDF listo. Si no se descarga automáticamente, pulsa Descargar PDF de nuevo.");}
+if(ready){if(preferences.auto_download_pdf){$("download").click();status("PDF listo. Si no se descarga automáticamente, pulsa Descargar PDF de nuevo.");}else{status("PDF listo. Pulsa Descargar PDF de nuevo para guardarlo.");}}
 };
 $("rename").onclick=()=>run(()=>update("",{name:$("project-name").value}),"Guardando…");
 $("back").onchange=()=>run(()=>update("",{common_back:$("back").value}),"Guardando reverso…");
@@ -474,9 +485,14 @@ $("style-preference-form").onsubmit=e=>{e.preventDefault();run(async()=>{
   await api("/api/art-style",{source:$("style-source").value,frame:$("style-frame").value,keywords:$("style-keywords").value});
   await refresh();$("style-preference-dialog").close();
 },"Guardando estilo…");};
+$("user-preferences-form").onsubmit=e=>{e.preventDefault();run(async()=>{
+  const data=Object.fromEntries(Object.entries(preferenceFields).map(([key,id])=>[key,$(id).checked]));
+  displayPreferences(await api("/api/preferences",data));
+},"Guardando preferencias…");};
 $("logout").onclick=()=>run(async()=>{await api("/api/logout",{});window.location.replace("/");},"Cerrando sesión…");
 run(async()=>{
   const me=await api("/api/me");multiuser=me.multiuser;
+  displayPreferences(await api("/api/preferences"));
   $("account-name").hidden=!multiuser;$("account-name").textContent="Usuario: "+me.username;$("logout").hidden=!multiuser;
   await refresh();if(projects.length){selected.add(projects[0].id);await openProject(projects[0].id);}
 },"Cargando proyectos…");
