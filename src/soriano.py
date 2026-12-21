@@ -848,7 +848,7 @@ class Soriano:
             back_art, back = self.custom_face(data["back"])
             back_name = str(data.get("back_name") or (name + " · reverso" if p.kind == "deck" else "Reverso personalizado")).strip()[:250]
         p.resolved.append(ResolvedCard(
-            card=DeckCard(name=name.strip(), quantity=qty, art=art,
+            card=DeckCard(name=name.strip(), quantity=qty, art=art, custom_token_upload=True,
                           back_name=back_name, back_art=back_art),
             front_path=front, back_path=back))
         if p.kind == "deck":
@@ -983,7 +983,8 @@ class Soriano:
     def change_card(self, p, i, data):
         item = self.index(p, i)
         if p.kind == "custom_tokens" or (i >= p.token_start and not item.card.requires_back
-                and custom_token_name(item.card.name) and not ("art" in data or "search_name" in data or "back_search_name" in data)):
+                and custom_token_name(item.card.name) and (item.card.custom_token_upload or "back_mode" in data)
+                and not ("art" in data or "search_name" in data or "back_search_name" in data)):
             return self.change_custom_token(p, i, data)
         card = item.card
         for field in ("search_name", "back_search_name"):

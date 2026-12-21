@@ -113,7 +113,7 @@ async function refresh() {
   drawProjects();
 }
 async function openProject(id) {
-  customUploadOpen=false;current=await api("/api/projects/"+id); showTokens=current.kind==="custom_tokens"; missingOnly=false; $("card-filter").value=""; $("quality-filter").value="all";
+  current=await api("/api/projects/"+id); customUploadOpen=current.kind==="custom_tokens";showTokens=current.kind==="custom_tokens"; missingOnly=false; $("card-filter").value=""; $("quality-filter").value="all";
   await drawDetail(); drawProjects();
 }
 async function drawDetail() {
@@ -147,7 +147,7 @@ function drawCards() {
   $("manual").hidden=custom||!showTokens||missingOnly;
   $("token-bank-toolbar").hidden=!showTokens||missingOnly;
   $("open-token-bank").hidden=!multiuser;
-  $("custom-panel").hidden=!showTokens||missingOnly||(!custom&&!customUploadOpen);
+  $("custom-panel").hidden=!showTokens||missingOnly||!customUploadOpen;
   $("quality-filter").options[2].disabled=custom;
   const active=current.entries.filter(c=>!c.excluded);
   const missing=active.filter(isMissing).length;

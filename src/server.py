@@ -299,7 +299,7 @@ def handler_for(app, secure_cookie=True):
                             raise ValueError("Confirma que quieres compartir la ficha.")
                         self.json(self.app.share_bank_token(data["id"]))
                     elif parts == ["api", "custom-project"]:
-                        self.json(self.app.detail(self.app.create_token_project(data.get("name", ""))), 201)
+                        raise ValueError("Añade las fichas personalizadas directamente desde un mazo.")
                     elif parts == ["api", "order"]:
                         path = self.app.order(data["ids"], progress=notify) if operation else self.app.order(data["ids"])
                         notify("PDF listo para descargar", 1, 1)

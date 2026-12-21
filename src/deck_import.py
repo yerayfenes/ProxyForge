@@ -49,8 +49,10 @@ def parse_import_text(text, include_sideboard=False):
             category = match[1]
             role = any(METADATA.sub("", x).strip().casefold() in HEADINGS for x in category.split(","))
             archidekt = bool(re.match(r"^\d+\s*x\s+", line, re.I))
+            has_printing = bool(re.search(r"\([a-z0-9]{2,6}\)\s+[a-z0-9★*._-]+\s*$", line[:match.start()], re.I))
             if role or METADATA.search(category) or "," in category or (
-                    _parse_art_content(category) is None and archidekt):
+                    archidekt and (_parse_art_content(category) is None or
+                                   (has_printing and not category.lower().startswith(("mpc:", "scryfall:", "file:"))))):
                 metadata.extend(category.split(","))
                 line = line[:match.start()].rstrip()
         roles = [METADATA.sub("", tag).strip().casefold() for tag in metadata]

@@ -371,7 +371,7 @@ class MultiUserSoriano(Soriano):
         art = "file:" + self.register_upload("bank-" + front.name, front)
         back_art = "file:" + self.register_upload("bank-" + back.name, back) if back else None
         back_name = name if back == front else (name + " · reverso" if back else None)
-        item = ResolvedCard(card=DeckCard(name=name, quantity=qty, art=art,
+        item = ResolvedCard(card=DeckCard(name=name, quantity=qty, art=art, custom_token_upload=True,
                             back_name=back_name, back_art=back_art),
                             front_path=front, back_path=back)
         p.resolved.append(item)
