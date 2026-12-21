@@ -99,7 +99,8 @@ def inventory(root, compact=False):
     # Separate legacy copies are intentionally retained. PDF files and preview
     # caches are reported separately and never linked or removed by this tool.
     pdfs = [p for p in output.rglob("*.pdf") if p.is_file()] if output.is_dir() else []
-    previews = [p for p in output.rglob("*") if p.is_file() and ".preview-cache" in p.parts] if output.is_dir() else []
+    previews = [p for p in output.rglob("*") if p.is_file() and (".preview-cache" in p.parts or
+                (output / "nas-work" / "previews") in p.parents)] if output.is_dir() else []
     def stats(paths):
         distinct = {}
         for p in paths:

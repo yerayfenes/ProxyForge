@@ -43,7 +43,8 @@ def export_collection(app, destination, full=False):
     manual_pairs = set()
     records = list(app.selections.values())
     if hasattr(app, "shared"):
-        records += list(app.shared.records.values())
+        with app.shared.lock:
+            records += list(app.shared.records.values())
     for record in records:
         if record.get("manual") and record.get("back_path"):
             manual_pairs.update(Path(record[k]).resolve() for k in ("path", "back_path"))
@@ -81,7 +82,7 @@ def export_collection(app, destination, full=False):
             obj["common_back"] = asset(project.common_back)
             if not obj["common_back"]:
                 raise ValueError("Falta el reverso común de " + project.name)
-            for item, entry in zip(project.resolved, obj["resolved"]):
+            for index, (item, entry) in enumerate(zip(project.resolved, obj["resolved"])):
                 card = item.card
                 local_pair = card.requires_back and any(
                     path and Path(path).resolve() in local_paths | manual_pairs
@@ -89,14 +90,15 @@ def export_collection(app, destination, full=False):
                 for face, marker in (("front", card.art), ("back", card.art if card.requires_back else card.back_art)):
                     path = getattr(item, face + "_path")
                     local = path and Path(path).resolve() in local_paths
-                    include = full or project.kind == "custom_tokens" or local_pair or local or not pinned(marker)
+                    include = (full or index in project.excluded_tokens or project.kind == "custom_tokens"
+                               or local_pair or local or not pinned(marker))
                     entry[face + "_path"] = asset(path) if include else None
             exported.append(obj)
         aliases = {name: key for name, path in uploads.items() if (key := asset(path))}
-        if not hasattr(app, "uploads"):
-            aliases = {path.name: key for path in app.images.iterdir()
-                       if path.is_file() and path.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")
-                       and (key := asset(path))}
+        # Include unused original/legacy uploads from this account as well.
+        for path in app.images.iterdir():
+            if path.name not in aliases and path.is_file() and path.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
+                aliases[path.name] = asset(path)
         private = []
         if hasattr(app, "private_tokens"):
             for record in app.private_tokens.list():
@@ -197,6 +199,8 @@ def _load(archive):
         ref(record.get("back"))
     if used != assets:
         raise ValueError("El paquete contiene imágenes no referenciadas.")
+    if not isinstance(manifest.get("style", {}), dict):
+        raise ValueError("Estilo no válido.")
     style = validate_style(manifest.get("style", {}))
     preferences = manifest.get("preferences", {})
     if not isinstance(preferences, dict) or any(type(v) is not bool for v in preferences.values()):
@@ -243,6 +247,8 @@ def _remote(app, project, card, token, pair=False):
         return ResolvedCard(card=card.model_copy(update={"art": record.get("art")}),
                             front_path=Path(record["path"]),
                             back_path=Path(record["back_path"]) if pair else None)
+    if marker and not pinned(marker):
+        return ResolvedCard(card=card)
     if marker and getattr(app.strategy, "has_exact_art", None) and not app.strategy.has_exact_art(marker):
         return ResolvedCard(card=card)
     found = app.resolve_entry(project.id, card)

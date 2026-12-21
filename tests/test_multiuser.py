@@ -1,5 +1,7 @@
 """Private projects/PDFs and shared immutable art in server mode."""
 import base64
+import io
+import zipfile
 import json
 from http.server import ThreadingHTTPServer
 from threading import Thread
@@ -187,7 +189,7 @@ def test_http_authentication_and_cross_account_access(tmp_path):
         return value.split(";")[0]
     try:
         assert b"Iniciar sesi" in request("/")[0]
-        for path in ("/api/projects", "/api/art-style", "/api/preferences", "/api/projects/"+a.id,
+        for path in ("/api/projects", "/api/art-style", "/api/preferences", "/api/collection/export", "/api/projects/"+a.id,
                      "/api/pdf/"+private_pdf.parent.name, "/api/shared-art/"+next(iter(lib.bank.records))):
             with pytest.raises(HTTPError) as error:
                 request(path)
@@ -216,6 +218,15 @@ def test_http_authentication_and_cross_account_access(tmp_path):
             request("/api/projects/"+a.id+"/common-back",cookie=cb)
         assert error.value.code in (400,403,404)
         assert json.loads(request("/api/custom-token-bank",cookie=cb)[0]) == []
+        package, headers = request("/api/collection/export",cookie=ca)
+        assert "proxyforge-collection.zip" in headers["Content-Disposition"]
+        with zipfile.ZipFile(io.BytesIO(package)) as z:
+            assert [p["id"] for p in json.loads(z.read("manifest.json"))["projects"]] == [a.id]
+        req = Request(base+"/api/collection/import",data=package,headers={"Cookie":cb,"Content-Type":"application/zip"})
+        with urlopen(req, timeout=30) as response:
+            report = json.load(response)
+        assert [p["id"] for p in report["imported"]] == [a.id]
+        assert bob.get(a.id).card_count() == alice.get(a.id).card_count()
         assert request("/api/pdf/"+private_pdf.parent.name,cookie=ca)[0].startswith(b"%PDF")
         options=json.loads(request("/api/projects/"+b.id+"/shared-arts/0",cookie=cb)[0])
         assert options and request(options[0]["image_url"],cookie=cb)[0].startswith(b"\xff\xd8")

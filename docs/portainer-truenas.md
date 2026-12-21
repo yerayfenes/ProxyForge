@@ -1,18 +1,12 @@
 # Move the Windows multi-user library to Portainer + TrueNAS
 
-Use this procedure for an already migrated, authenticated Windows library (the
-`proxyforge.cmd` launcher). Keep the original application stopped while copying.
-Do not run `src.accounts migrate` or create the same users again: the full SQLite
-database and private libraries are already included.
+For an authenticated Windows library (the `proxyforge.cmd` launcher), choose portable collection transfer (recommended for a fresh server) or an offline full-data copy. Keep a separate stopped-server backup either way.
 
 ## Layout
 
 - Linux Docker host: `/opt/proxyforge/{input,output,data}`, including accounts,
-  project JSON, preferences, private upload aliases, variant index, previews,
-  existing PDFs and legacy files.
-- TrueNAS: a dedicated writable NFS dataset with an `images` subdirectory.
-  Only the shared immutable blobs (including private uploads) live on the NAS.
-  The variant JSON and SQLite database stay on local storage.
+  project JSON, preferences, private upload aliases and variant index. Retain legacy files only until verified and archived.
+- TrueNAS: a dedicated writable NFS dataset with `images` and `work` subdirectories. Shared immutable blobs (including private uploads), PDF orders, previews, transient downloads and transfer files live on the NAS. Variant JSON and SQLite remain local.
 - The container still sees `/app/output/shared-art/images`, so existing absolute
   Docker references do not need to be rewritten.
 
@@ -34,7 +28,7 @@ sudo mount -t nfs -o vers=4.1,hard 192.168.1.50:/mnt/tank/proxyforge /mnt/proxyf
 findmnt --mountpoint /mnt/proxyforge-nas
 ```
 
-Only after confirming it is mounted, create `/mnt/proxyforge-nas/images`.
+Only after confirming it is mounted, create `/mnt/proxyforge-nas/images` and `/mnt/proxyforge-nas/work`.
 Configure the mount to survive reboot (for example in `/etc/fstab` on a
 systemd-based Linux host):
 
@@ -46,7 +40,26 @@ Test mounting and write access before deploying. Leave the underlying local
 mount point empty. The stack refuses to create missing host directories and
 refuses to start without a writable NAS image directory and marker file.
 
-## 2. Copy the full library
+## 2. Choose a migration method
+
+### Recommended: portable collection export/import
+
+On Windows update ProxyForge, sign in as each account, and use **Mis proyectos → Exportar todos mis proyectos**. The ZIP includes active projects, chosen art references, user style/preferences, local images, private reusable tokens and common backs. Downloadable pinned art is omitted by default; enable the full-image option for offline fidelity. No PDF, account passwords, sessions or other users' projects are included. Keep a separate backup of the full library for rollback.
+
+For a fresh deployment create empty local input/output/data directories and initialize the NAS mounts:
+
+```sh
+sudo mkdir -p /opt/proxyforge/input /opt/proxyforge/output /opt/proxyforge/data
+findmnt --mountpoint /mnt/proxyforge-nas
+sudo mkdir -p /mnt/proxyforge-nas/images /mnt/proxyforge-nas/work
+sudo touch /mnt/proxyforge-nas/images/.proxyforge-nas /mnt/proxyforge-nas/work/.proxyforge-nas
+```
+
+Deploy using step 3. Create the destination accounts with `python -m src.accounts add USERNAME` in the container (existing passwords can be kept by copying the stopped source SQLite database separately before starting, but do not copy it over an active or existing account database). Sign into each account and use **Importar colección ZIP**. Existing project IDs are skipped, not overwritten. The importer prioritizes matching exact art in the shared bank, then uses the existing providers; unavailable versions remain missing for review. Private reusable tokens are restored privately, while images applied to regular decks follow the existing shared-bank policy. The ZIP limit is 2 GiB (4 GiB expanded); reverse proxy body limits and timeouts must allow this upload. Continue with step 4.
+
+### Alternative: copy the full library (including accounts and old PDFs)
+
+Do not run the legacy account migration or recreate existing users after copying the full authenticated library.
 
 In Windows PowerShell, from the ProxyForge repository, stop the application and
 make an archive outside the repository:
@@ -93,6 +106,22 @@ were transfer errors. Create the startup marker only after verification:
 sudo touch /mnt/proxyforge-nas/images/.proxyforge-nas
 ```
 
+Prepare the NAS work folder and copy any existing PDF orders by account, while the app is stopped:
+
+```sh
+sudo mkdir -p /mnt/proxyforge-nas/work
+sudo touch /mnt/proxyforge-nas/work/.proxyforge-nas
+for account in /opt/proxyforge/output/users/*; do
+  [ -d "$account/output/mtg" ] || continue
+  destination="/mnt/proxyforge-nas/work/users/$(basename "$account")/mtg"
+  sudo mkdir -p "$destination"
+  sudo rsync -rt "$account/output/mtg/" "$destination/"
+  sudo rsync -rcni "$account/output/mtg/" "$destination/"
+done
+```
+
+Keep the original local copies until verified. New PDF orders, previews and transfer files now go to the NAS.
+
 Keep the local image copy for rollback until the new deployment is verified.
 The nested bind mount hides this copy inside the container.
 
@@ -104,7 +133,8 @@ Use a Docker Standalone Git stack:
 - Reference: `refs/heads/archidekt-soriano`
 - Compose path: `docker-compose.truenas.yml`
 - Environment: `PROXYFORGE_DATA_DIR=/opt/proxyforge`,
-  `PROXYFORGE_NAS_IMAGES_DIR=/mnt/proxyforge-nas/images`.
+  `PROXYFORGE_NAS_IMAGES_DIR=/mnt/proxyforge-nas/images`,
+  `PROXYFORGE_NAS_WORK_DIR=/mnt/proxyforge-nas/work`.
 
 Keep the default loopback binding and secure cookies when using a host HTTPS
 reverse proxy. If the reverse proxy is another container, connect it to the
