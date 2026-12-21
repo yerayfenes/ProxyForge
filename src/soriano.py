@@ -987,6 +987,9 @@ class Soriano:
 
     def change_card(self, p, i, data):
         item = self.index(p, i)
+        custom_face_upload = data.get("custom_token_face") is True
+        if custom_face_upload and ("image" not in data or i < p.token_start or item.card.requires_back):
+            raise ValueError("Solo puedes declarar una cara personalizada de una ficha no oficial.")
         if p.kind == "custom_tokens" or (i >= p.token_start and not item.card.requires_back
                 and custom_token_name(item.card.name) and (item.card.custom_token_upload or "back_mode" in data)
                 and not ("art" in data or "search_name" in data or "back_search_name" in data)):
@@ -1019,12 +1022,33 @@ class Soriano:
             # A missing image can be supplied independently of the other face.
             # Verify physical layout before allowing a common reverse.
             verify = getattr(self.strategy, "soriano_faces", None)
-            local_token = i >= p.token_start and custom_token_name(card.name if face == "front" else card.back_name)
-            if verify and not local_token and not (i >= p.token_start and custom_token_name(card.name) and face == "back"):
-                checked = verify(self.lookup_card(card))
-                if checked is None:
-                    raise ValueError("No se pudo verificar el tipo de carta. Reintenta la búsqueda.")
-                card = self.restore_reference(card, checked)
+            if custom_face_upload:
+                field = "name" if face == "front" else "back_name"
+                name = getattr(card, field)
+                if not name:
+                    raise ValueError("Esta ficha usa el reverso común del proyecto.")
+                if not custom_token_name(name):
+                    edits = {field: "custom: " + name,
+                             "search_name" if face == "front" else "back_search_name": None}
+                    # Preserve a same-name token pair's identity without
+                    # replacing either image or changing the reverse mode.
+                    if card.back_name == card.name:
+                        edits.update(name="custom: " + name, back_name="custom: " + name,
+                                     search_name=None, back_search_name=None)
+                    card = card.model_copy(update=edits)
+            local_token = (i >= p.token_start and not card.requires_back
+                           and custom_token_name(card.name if face == "front" else card.back_name))
+            if verify and not local_token:
+                if i >= p.token_start and face == "back" and card.back_name and not card.requires_back:
+                    reverse = DeckCard(name=card.back_search_name or card.back_name, quantity=1, art=card.back_art)
+                    checked = verify(reverse)
+                    if checked is None or checked.requires_back:
+                        raise ValueError("No se pudo verificar el tipo de ficha. Si es personalizada, marca esa opción.")
+                else:
+                    checked = verify(self.lookup_card(card))
+                    if checked is None:
+                        raise ValueError("No se pudo verificar el tipo de carta. Si es una ficha personalizada, marca esa opción.")
+                    card = self.restore_reference(card, checked)
             if card.requires_back and not data.get("confirm_official"):
                 raise ValueError("Confirma que la imagen corresponde a la cara oficial de esta edición.")
             if face == "back" and not (card.requires_back or card.back_name):
