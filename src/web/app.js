@@ -2,6 +2,7 @@
 const $ = id => document.getElementById(id);
 let projects = [], selected = new Set(), current = null, showTokens = false;
 let multiuser=false;
+let printShares={incoming:[],outgoing:[]}, selectedShared=new Set(), printJob=null;
 let activeStyle=null, tokenBank=[], deckFiles=[], customUploadOpen=false;
 let preferences={sync_art_across_projects:true,auto_download_pdf:true};
 const preferenceFields={sync_art_across_projects:"pref-sync-art",auto_download_pdf:"pref-auto-pdf"};
@@ -120,7 +121,61 @@ async function trackedRequest(path,body,file=null){
     await delay(1500);
   }
 }
-function invalidate() { $("download").hidden = true; $("download").removeAttribute("href"); }
+function invalidate() {
+  // A prepared download stays accessible even if selection changes; it is a
+  // snapshot. Do not silently discard a large completed download.
+  if(!printJob){$("download-files").hidden=true;$("download").hidden=true;}
+}
+function shareKey(p){return p.owner+":"+p.id;}
+function sheetsPerPDF(){
+  return Number($("sheets-per-pdf").value==="custom"?$("custom-sheets").value:$("sheets-per-pdf").value);
+}
+async function refreshPrintShares(){
+  if(!multiuser)return;
+  printShares=await api("/api/print-shares");
+  selectedShared=new Set([...selectedShared].filter(k=>printShares.incoming.some(p=>shareKey(p)===k)));
+  const incoming=$("shared-order"),outgoing=$("outgoing-print-shares");
+  incoming.replaceChildren();outgoing.replaceChildren();
+  if(!printShares.incoming.length)incoming.append(el("small","No tienes proyectos compartidos."));
+  for(const p of printShares.incoming){
+    const label=el("label",undefined,"check"),box=el("input");
+    box.type="checkbox";box.checked=selectedShared.has(shareKey(p));
+    box.onchange=()=>{if(box.checked)selectedShared.add(shareKey(p));else selectedShared.delete(shareKey(p));counts();};
+    label.append(box,el("span",p.owner+" · "+p.name+" · "+(p.cards+p.tokens)+" cartas y fichas"));
+    incoming.append(label);
+  }
+  for(const p of printShares.outgoing){
+    const row=el("div"),button=el("button","Retirar permiso","secondary");
+    row.append(el("small",p.name+" → "+p.recipient),button);
+    button.onclick=()=>run(async()=>{
+      await api("/api/print-shares",{recipient:p.recipient,ids:[p.id],grant:false});
+      await refreshPrintShares();
+    },"Retirando permiso…");
+    outgoing.append(row);
+  }
+  counts();
+}
+$("refresh-print-shares").onclick=()=>run(refreshPrintShares,"Cargando compartidos…");
+$("share-print").onclick=()=>run(async()=>{
+  const recipient=$("share-recipient").value.trim();
+  if(!recipient||!selected.size)throw new Error("Selecciona tus proyectos y el usuario destinatario.");
+  await api("/api/print-shares",{recipient,ids:[...selected],grant:true});
+  $("share-recipient").value="";
+  await refreshPrintShares();
+},"Compartiendo permiso de impresión…");
+$("sheets-per-pdf").onchange=()=>{
+  $("custom-sheets-label").hidden=$("sheets-per-pdf").value!=="custom";
+  counts();
+};
+$("custom-sheets").oninput=counts;
+$("delete-print-files").onclick=()=>run(async()=>{
+  if(!printJob)return;
+  await api("/api/print-files/delete",{job:printJob});
+  printJob=null;
+  $("download-list").replaceChildren();
+  $("download").removeAttribute("href");
+  invalidate();
+},"Eliminando PDFs temporales…");
 function drawProjects() {
   $("projects").replaceChildren();
   $("order").replaceChildren();
@@ -137,9 +192,9 @@ function drawProjects() {
   counts();
 }
 function counts() {
-  const chosen=projects.filter(p=>selected.has(p.id));
-  const n=chosen.reduce((a,p)=>a+p.cards+p.tokens,0);
-  $("count").textContent=chosen.length+" proyectos · "+n+" cartas y fichas · "+Math.ceil(n/9)+" hojas A4";
+  const chosen=[...projects.filter(p=>selected.has(p.id)),...printShares.incoming.filter(p=>selectedShared.has(shareKey(p)))];
+  const n=chosen.reduce((a,p)=>a+p.cards+p.tokens,0),sheets=Math.ceil(n/9),limit=sheetsPerPDF();
+  $("count").textContent=chosen.length+" proyectos · "+n+" cartas y fichas · "+sheets+" hojas A4"+(n&&limit>0?" · "+Math.ceil(sheets/limit)+" PDFs":"");
 }
 function styleLabel(style){return (style.source?style.source+" · ":"")+(style.frame==="full-art"?"Full art":style.frame==="standard"?"Marco clásico":"Cualquier marco")+(style.keywords?" · "+style.keywords:"");}
 async function refresh() {
@@ -488,17 +543,31 @@ $("import").onclick=()=>run(async()=>{
   $("urls").value="";$("decktext").value="";$("deck-files").value="";deckFiles=[];$("deck-file-list").textContent="";
 },"Importando mazos",true);
 $("generate").onclick=async()=>{
+let fileCount=0;
 const ready=await run(async()=>{
-  if(!selected.size)throw new Error("Selecciona al menos un mazo.");
-  invalidate();
-  const r=await trackedRequest("/api/order",{ids:projects.filter(p=>selected.has(p.id)).map(p=>p.id)});
-  const link=$("download");
-  link.href=r.url;link.download="pedido_soriano.pdf";link.hidden=false;
-  // Same-origin attachment: let the browser stream it to disk, not a JS
-  // Blob holding hundreds of MB. Keep the link for blocked auto-downloads.
+  if(!selected.size&&!selectedShared.size)throw new Error("Selecciona al menos un mazo.");
+  const sheets=sheetsPerPDF();
+  if(!Number.isInteger(sheets)||sheets<0||sheets>100||($("sheets-per-pdf").value==="custom"&&sheets===0))
+    throw new Error("Introduce entre 1 y 100 hojas por PDF.");
+  const r=await trackedRequest("/api/order",{
+    ids:projects.filter(p=>selected.has(p.id)).map(p=>p.id),
+    shared:printShares.incoming.filter(p=>selectedShared.has(shareKey(p))).map(p=>({owner:p.owner,id:p.id})),
+    temporary:true,sheets_per_pdf:sheets
+  });
+  const list=$("download-list");list.replaceChildren();printJob=r.job;fileCount=r.files.length;
+  for(const file of r.files){
+    const link=el("a",file.name+" · "+file.cards+" cartas · "+(file.bytes/1048576).toFixed(1)+" MiB");
+    link.href=file.url;link.download=file.name;list.append(link);
+  }
+  $("download-files").hidden=false;
+  // Browser native streaming: no large JavaScript Blob. Multiple downloads
+  // require explicit clicks to avoid browser pop-up/download restrictions.
   return true;
 },"Generando PDF para Soriano",true);
-if(ready){if(preferences.auto_download_pdf){$("download").click();status("PDF listo. Si no se descarga automáticamente, pulsa Descargar PDF de nuevo.");}else{status("PDF listo. Pulsa Descargar PDF de nuevo para guardarlo.");}}
+if(ready){
+  if(fileCount===1&&preferences.auto_download_pdf)$("download-list").firstElementChild.click();
+  status(fileCount===1?"PDF listo. Guárdalo antes de que caduque.":fileCount+" PDFs listos. Descarga cada archivo y confirma cuando estén guardados.");
+}
 };
 $("rename").onclick=()=>run(()=>update("",{name:$("project-name").value}),"Guardando…");
 $("back").onchange=()=>run(()=>update("",{common_back:$("back").value}),"Guardando reverso…");
@@ -624,8 +693,8 @@ $("user-preferences-form").onsubmit=e=>{e.preventDefault();run(async()=>{
 $("logout").onclick=()=>run(async()=>{await api("/api/logout",{});window.location.replace("/");},"Cerrando sesión…");
 run(async()=>{
   const me=await api("/api/me");multiuser=me.multiuser;
-  $("import-collection").hidden=!multiuser;
+  $("import-collection").hidden=!multiuser;$("print-share-panel").hidden=!multiuser;
   displayPreferences(await api("/api/preferences"));
   $("account-name").hidden=!multiuser;$("account-name").textContent="Usuario: "+me.username;$("logout").hidden=!multiuser;
-  await refresh();if(projects.length){selected.add(projects[0].id);await openProject(projects[0].id);}
+  await refresh();await refreshPrintShares();if(projects.length){selected.add(projects[0].id);await openProject(projects[0].id);}
 },"Cargando proyectos…");
