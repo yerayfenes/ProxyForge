@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import shutil
 import zipfile
@@ -15,6 +16,9 @@ from .art_style import validate_style
 from .models import DeckCard, ResolvedCard
 from .projects import Project
 from .tokens import custom_token_name
+
+log = logging.getLogger(__name__)
+RESTORE_BATCH = 64
 
 MAX_UPLOAD = 2 * 1024**3
 MAX_EXPANDED = 4 * 1024**3
@@ -235,20 +239,107 @@ def _alias(app, path):
     return app.register_upload("portable-" + path.name, path)
 
 
-def _remote(app, project, card, token, pair=False):
-    marker = card.art
-    if (marker or "").startswith("file:") or custom_token_name(card.name):
-        return ResolvedCard(card=card)
+def _cached_remote(app, card, token, pair):
     candidates = app.shared.variants(card.name, token, pair=pair, paired=not pair)
     candidates = [r for r in candidates if app.record_language(r) not in ("foreign", "textless")
-                  and (not marker or r.get("art") == marker)]
+                  and (not card.art or r.get("art") == card.art)]
     if candidates:
         record = app.shared.ranked(candidates, app.art_style)[0]
         return ResolvedCard(card=card.model_copy(update={"art": record.get("art")}),
                             front_path=Path(record["path"]),
                             back_path=Path(record["back_path"]) if pair else None)
+    return None
+
+
+def _remote_key(card, token, pair):
+    return card.model_dump_json(), token, pair
+
+
+def _prepare_remote(app, project, start, end, assets, notify):
+    """Fetch missing pinned faces in bounded batches; never publish from workers.
+
+    Keep exact art and physical-face checks. Local assets, private/excluded
+    tokens and existing shared variants never enter the download queue.
+    """
+    if project.kind == "custom_tokens":
+        return {}
+    tasks = {}
+    def add(card, token, pair=False):
+        if not pinned(card.art) or custom_token_name(card.name):
+            return
+        if _cached_remote(app, card, token, pair) is None:
+            tasks.setdefault(_remote_key(card, token, pair), card)
+
+    for i in range(start, end):
+        if i in project.excluded_tokens:
+            continue
+        item = project.resolved[i]
+        card, token = item.card, i >= project.token_start
+        front = assets.get(item.front_path.as_posix()) if item.front_path else None
+        back = assets.get(item.back_path.as_posix()) if item.back_path else None
+        if card.requires_back:
+            if front is None or back is None:
+                add(card, token, True)
+        else:
+            if front is None:
+                add(card.model_copy(update={"back_name": None, "back_art": None,
+                                            "back_search_name": None}), token)
+            if card.back_name and back is None:
+                add(DeckCard(name=card.back_name, search_name=card.back_search_name,
+                             quantity=1, art=card.back_art), token)
+    if not tasks:
+        return {}
+
+    prepared = {}
+    try:
+        # Prime the provider's metadata cache once per batch, before workers.
+        lookups = [app.lookup_card(card) for card in tasks.values()]
+        notify("Consultando metadatos de artes exactos", 0, len(tasks))
+        prefetch_metadata = getattr(app.strategy, "prefetch_soriano_metadata", None)
+        if prefetch_metadata:
+            prefetch_metadata(lookups)
+        prefetch = getattr(app.strategy, "prefetch", None)
+        if prefetch:
+            prefetch(lookups)
+        exact = getattr(app.strategy, "has_exact_art", None)
+        pending = []
+        for key, card in tasks.items():
+            if exact and not exact(card.art):
+                prepared[key] = ResolvedCard(card=card)
+            else:
+                pending.append((key, card))
+        if pending:
+            notify("Descargando artes exactos", 0, len(pending))
+            results = app.exporter.resolve_images(project.id,
+                [app.lookup_card(card) for _, card in pending],
+                workers=app.workers,
+                on_completed=lambda done, total, card: notify("Descargando artes exactos", done, total))
+            if len(results) != len(pending):
+                raise ValueError("Número de referencias resueltas inesperado.")
+            for (key, card), result in zip(pending, results):
+                found = result.model_copy(update={"card": app.restore_reference(card, result.card)})
+                pair = key[2]
+                prepared[key] = (found if bool(found.card.requires_back) == pair and found.card.art == card.art
+                                 else ResolvedCard(card=card))
+    except Exception:
+        # Keep existing per-card recovery/error reporting if a batch fails.
+        # The exporter reuses downloaded files, so completed work is not lost.
+        log.exception("Portable image batch failed; using individual recovery")
+    return prepared
+
+
+def _remote(app, project, card, token, pair=False, prepared=None):
+    marker = card.art
+    if (marker or "").startswith("file:") or custom_token_name(card.name):
+        return ResolvedCard(card=card)
+    cached = _cached_remote(app, card, token, pair)
+    if cached is not None:
+        return cached
     if marker and not pinned(marker):
         return ResolvedCard(card=card)
+    key = _remote_key(card, token, pair)
+    if prepared is not None and key in prepared:
+        return prepared[key]
     if marker and getattr(app.strategy, "has_exact_art", None) and not app.strategy.has_exact_art(marker):
         return ResolvedCard(card=card)
     found = app.resolve_entry(project.id, card)
@@ -257,7 +348,7 @@ def _remote(app, project, card, token, pair=False):
     return found
 
 
-def _restore_item(app, project, item, assets, token, excluded, errors):
+def _restore_item(app, project, item, assets, token, excluded, errors, prepared=None):
     card = item.card
     front = assets.get(item.front_path.as_posix()) if item.front_path else None
     back = assets.get(item.back_path.as_posix()) if item.back_path else None
@@ -269,7 +360,7 @@ def _restore_item(app, project, item, assets, token, excluded, errors):
     if project.kind != "custom_tokens" and not excluded:
         try:
             if card.requires_back and (front is None or back is None):
-                candidate = _remote(app, project, card, token, pair=True)
+                candidate = _remote(app, project, card, token, pair=True, prepared=prepared)
                 if candidate.front_path and candidate.back_path:
                     front = front or app.shared.asset(candidate.front_path)
                     back = back or app.shared.asset(candidate.back_path)
@@ -277,14 +368,14 @@ def _restore_item(app, project, item, assets, token, excluded, errors):
             elif not card.requires_back:
                 if front is None:
                     lookup = card.model_copy(update={"back_name": None, "back_art": None, "back_search_name": None})
-                    candidate = _remote(app, project, lookup, token)
+                    candidate = _remote(app, project, lookup, token, prepared=prepared)
                     if candidate.front_path:
                         front = app.shared.asset(candidate.front_path)
                         edits["art"] = candidate.card.art
                 if card.back_name and back is None:
                     lookup = DeckCard(name=card.back_name, search_name=card.back_search_name,
                                       quantity=1, art=card.back_art)
-                    candidate = _remote(app, project, lookup, token)
+                    candidate = _remote(app, project, lookup, token, prepared=prepared)
                     if candidate.front_path:
                         back = app.shared.asset(candidate.front_path)
                         edits["back_art"] = candidate.card.art
@@ -332,10 +423,15 @@ def import_collection(app, source, restore_settings=True, progress=None):
                 common = assets[project.common_back.as_posix()]
                 _alias(app, common)
                 project.common_back = common
-                for i, item in enumerate(project.resolved):
-                    notify(f"Proyecto {number}/{len(projects)} · {project.name}", i, len(project.resolved))
-                    project.resolved[i] = _restore_item(app, project, item, assets, i >= project.token_start,
-                                                      i in project.excluded_tokens, report["errors"])
+                for start in range(0, len(project.resolved), RESTORE_BATCH):
+                    end = min(start + RESTORE_BATCH, len(project.resolved))
+                    def batch_progress(stage, done=0, total=0):
+                        notify(f"Proyecto {number}/{len(projects)} · {stage}", done, total)
+                    prepared = _prepare_remote(app, project, start, end, assets, batch_progress)
+                    for i in range(start, end):
+                        notify(f"Proyecto {number}/{len(projects)} · {project.name}", i, len(project.resolved))
+                        project.resolved[i] = _restore_item(app, project, project.resolved[i], assets,
+                            i >= project.token_start, i in project.excluded_tokens, report["errors"], prepared)
                 app.store.save(project)
                 app.save_selections()
                 app.cleanup_bank()
