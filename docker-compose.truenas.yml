@@ -6,6 +6,10 @@ services:
     build:
       context: .
     restart: unless-stopped
+    # Preserve the legacy default; set both IDs to a dedicated non-root host account.
+    user: "${PROXYFORGE_UID:-0}:${PROXYFORGE_GID:-0}"
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "${PROXYFORGE_BIND_IP:-127.0.0.1}:8501:8501"
     environment:
