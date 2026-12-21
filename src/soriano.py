@@ -562,7 +562,12 @@ class Soriano:
                         "art": result.card.art, "requires_back": True, "front_only": False,
                         "back_name": None, "back_art": None})
                 else:
-                    updated = card.model_copy(update={"art": result.card.art,
+                    # Only remove a failed printing suffix after a successful
+                    # resolution of the same name; retain manual search aliases.
+                    clean, edition, number = _parse_card_reference(card.name)
+                    name = (clean if not card.search_name and (edition or number)
+                            and result.front_path and result.card.name == clean else card.name)
+                    updated = card.model_copy(update={"name": name, "art": result.card.art,
                         "front_only": result.card.front_only})
                 return result.model_copy(update={"card": updated})
             resolved.append(self.resolve_with_bank(pid, item, token, reuse))

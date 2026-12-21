@@ -512,3 +512,59 @@ def test_language_falls_back_to_english_without_a_translation(tmp_path):
 def test_language_never_pins_mpc_art():
     strategy = _spanish_strategy({})
     assert strategy.pin_art("Dark Leo & Shredder (TMT) 220", None) is None
+
+
+def test_long_collector_numbers_are_parsed_as_complete_printing_references():
+    from src.strategies.mtg import _parse_card_reference, _printing_target
+    for name, number in (("Avacyn's Pilgrim", "45209"), ("Battlefield Forge", "105882"),
+                         ("Karplusan Forest", "103480")):
+        assert _parse_card_reference(f"{name} (prm) {number}") == (name, "prm", number)
+        assert _printing_target(name, f"prm:{number}") == (name, "prm", number)
+
+
+def test_soriano_digital_printing_falls_back_to_clean_name_and_preserves_mpc(monkeypatch):
+    from src.models import DeckCard
+    name = "Battlefield Forge"
+    original = f"{name} (prm) 105882"
+    digital = {"name": name, "set": "prm", "collector_number": "105882",
+               "digital": True, "games": ["mtgo"], "layout": "normal"}
+    paper = {"name": name, "set": "frc", "collector_number": "65",
+             "digital": False, "games": ["paper", "mtgo"], "layout": "normal", "lang": "en"}
+    strategy = _strategy({})
+    monkeypatch.setattr(strategy, "_resolve_card",
+                        lambda name, art=None: digital if name == original else paper)
+    for marker, expected in ((None, None), ("mpc:exact", "mpc:exact"),
+                             ("scryfall:prm:105882", None)):
+        checked = strategy.soriano_faces(DeckCard(name=original, quantity=3, art=marker))
+        assert checked.name == name and checked.art == expected and checked.quantity == 3
+        assert not checked.requires_back
+    assert strategy.preferred_import_printing(DeckCard(name=original, quantity=1)) is None
+
+
+def test_soriano_missing_exact_printing_uses_same_name_not_wrong_card(monkeypatch):
+    from src.models import DeckCard
+    strategy = _strategy({})
+    card = DeckCard(name="Battlefield Forge (prm) 105882", quantity=1)
+    paper = {"name": "Battlefield Forge", "set": "frc", "collector_number": "65",
+             "games": ["paper"], "layout": "normal", "lang": "en"}
+    monkeypatch.setattr(strategy, "_resolve_card",
+                        lambda name, art=None: paper if name == "Battlefield Forge" else None)
+    assert strategy.soriano_faces(card).name == "Battlefield Forge"
+    monkeypatch.setattr(strategy, "_resolve_card", lambda *args: {"name": "Island", "layout": "normal"})
+    monkeypatch.setattr(strategy, "_search_all_prints", lambda *args: [])
+    assert strategy.soriano_faces(card) is None
+
+
+def test_soriano_printing_fallback_never_downgrades_verified_double_face(monkeypatch):
+    from src.models import DeckCard
+    strategy = _strategy({})
+    card = DeckCard(name="Delver of Secrets (prm) 123456", quantity=1, requires_back=True)
+    physical = {"name": "Delver of Secrets // Insectile Aberration", "set": "isd",
+                "collector_number": "51", "layout": "transform", "games": ["paper"]}
+    monkeypatch.setattr(strategy, "_resolve_card",
+                        lambda name, art=None: physical if name == "Delver of Secrets" else None)
+    result = strategy.soriano_faces(card)
+    assert result.requires_back and result.art == "scryfall:isd:51"
+    monkeypatch.setattr(strategy, "_resolve_card",
+                        lambda name, art=None: {**physical, "layout": "normal"} if name == "Delver of Secrets" else None)
+    assert strategy.soriano_faces(card) is None

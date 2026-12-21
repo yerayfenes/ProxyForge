@@ -16,6 +16,7 @@ from .art_style import validate_style
 from .models import DeckCard, ResolvedCard
 from .projects import Project
 from .tokens import custom_token_name
+from .strategies.mtg import _parse_card_reference
 
 log = logging.getLogger(__name__)
 RESTORE_BATCH = 64
@@ -372,6 +373,8 @@ def _restore_item(app, project, item, assets, token, excluded, errors, prepared=
                     if candidate.front_path:
                         front = app.shared.asset(candidate.front_path)
                         edits["art"] = candidate.card.art
+                        if not card.search_name and candidate.card.name == _parse_card_reference(card.name)[0]:
+                            edits["name"] = candidate.card.name
                 if card.back_name and back is None:
                     lookup = DeckCard(name=card.back_name, search_name=card.back_search_name,
                                       quantity=1, art=card.back_art)
@@ -379,6 +382,8 @@ def _restore_item(app, project, item, assets, token, excluded, errors, prepared=
                     if candidate.front_path:
                         back = app.shared.asset(candidate.front_path)
                         edits["back_art"] = candidate.card.art
+                        if not card.back_search_name and candidate.card.name == _parse_card_reference(card.back_name)[0]:
+                            edits["back_name"] = candidate.card.name
         except Exception as exc:
             errors.append(f"{project.name}: {card.name}: {exc}")
     restored = ResolvedCard(card=card.model_copy(update=edits), front_path=front, back_path=back)
