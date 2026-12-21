@@ -334,3 +334,52 @@ def test_background_jobs_return_before_work_and_are_owner_scoped(tmp_path, monke
         server.shutdown()
         thread.join(timeout=5)
         server.server_close()
+
+
+def test_custom_marker_upload_bypasses_lookup_only_for_explicit_token_faces(tmp_path, monkeypatch):
+    lib = library(tmp_path)
+    alice = lib.get("alice")
+    p = alice.add(text="1 Bolt", tokens=False)
+    p.resolved.append(ResolvedCard(card=DeckCard(name="White", back_name="White", quantity=1)))
+    alice.store.save(p)
+    calls = []
+    def verify(card):
+        calls.append(card.name)
+        return None
+    monkeypatch.setattr(alice.strategy, "soriano_faces", verify, raising=False)
+    image = base64.b64encode(CARD_PNG.read_bytes()).decode()
+    data = {"image": image, "face": "front"}
+    with pytest.raises(ValueError, match="verificar"):
+        alice.change_card(p, 1, data)
+    assert calls == ["White"]
+    calls.clear()
+    with pytest.raises(ValueError):
+        alice.change_card(p, 0, dict(data, custom_token_face=True))
+    p = alice.change_card(p, 1, dict(data, custom_token_face=True))
+    saved = alice.get(p.id).resolved[1]
+    assert saved.card.name == saved.card.back_name == "custom: White"
+    assert saved.front_path.is_file()
+    assert not calls
+    p = alice.change_card(p, 1, {"image": image, "face": "back"})
+    assert alice.get(p.id).resolved[1].back_path.is_file()
+    assert not calls
+    p.resolved.append(ResolvedCard(card=DeckCard(name="Official token", quantity=1, requires_back=True)))
+    alice.store.save(p)
+    with pytest.raises(ValueError):
+        alice.change_card(p, 2, dict(data, custom_token_face=True))
+
+
+def test_custom_marker_does_not_relabel_different_paired_face(tmp_path, monkeypatch):
+    lib = library(tmp_path)
+    alice = lib.get("alice")
+    p = alice.add(text="1 Bolt", tokens=False)
+    p.resolved.append(ResolvedCard(card=DeckCard(name="White", back_name="Soldier", quantity=2)))
+    alice.store.save(p)
+    monkeypatch.setattr(alice.strategy, "soriano_faces", lambda card: None, raising=False)
+    image = base64.b64encode(CARD_PNG.read_bytes()).decode()
+    p = alice.change_card(p, 1, {"image": image, "custom_token_face": True})
+    item = alice.get(p.id).resolved[1]
+    assert item.card.name == "custom: White"
+    assert item.card.back_name == "Soldier"
+    assert item.card.quantity == 2
+    assert item.back_path is None
