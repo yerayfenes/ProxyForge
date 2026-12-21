@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import shutil
 import hashlib
+import os
 from uuid import uuid4
 from pathlib import Path
 from threading import RLock
@@ -23,12 +24,12 @@ from .strategies.local import LocalStrategy
 class MultiUserSoriano(Soriano):
     independent_art = True
 
-    def __init__(self, root, bank, strategy=None):
+    def __init__(self, root, bank, strategy=None, bulk_dir=None):
         self.shared = bank
         self.request_lock = RLock()
         self.upload_index = Path(root) / "output" / "uploads.json"
         self.uploads = json.loads(self.upload_index.read_text(encoding="utf-8")) if self.upload_index.is_file() else {}
-        super().__init__(root, strategy)
+        super().__init__(root, strategy, bulk_dir=bulk_dir)
         self.private_tokens = CustomTokenBank(self.output / "custom_tokens.json", self.shared)
         self.public_tokens = CustomTokenBank(self.shared.directory / "custom_tokens.json", self.shared)
 
@@ -559,7 +560,10 @@ class UserLibrary:
     def __init__(self, root, strategy_factory=None):
         self.root = Path(root).resolve()
         self.accounts = Accounts(self.root / "output" / "accounts.sqlite3")
-        self.bank = SharedBank(self.root / "output" / "shared-art")
+        bulk = os.environ.get("PROXYFORGE_BULK_DIR")
+        self.bulk_dir = Path(bulk).resolve() if bulk else None
+        self.bank = SharedBank(self.root / "output" / "shared-art",
+                               preview_dir=self.bulk_dir / "previews" if self.bulk_dir else None)
         self.users = {}
         self.lock = RLock()
         self.strategy_factory = strategy_factory
@@ -572,7 +576,8 @@ class UserLibrary:
         with self.lock:
             if name not in self.users:
                 strategy = self.strategy_factory() if self.strategy_factory else None
-                self.users[name] = MultiUserSoriano(self.root / "output" / "users" / name, self.bank, strategy)
+                self.users[name] = MultiUserSoriano(self.root / "output" / "users" / name, self.bank, strategy,
+                    bulk_dir=self.bulk_dir / "users" / name if self.bulk_dir else None)
             return self.users[name]
 
     def migrate_if_needed(self, name):

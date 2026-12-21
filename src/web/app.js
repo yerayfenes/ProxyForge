@@ -58,7 +58,7 @@ function setOperationProgress(stage,done=0,total=0){
 }
 $("operation-dialog").addEventListener("cancel",e=>e.preventDefault());
 window.addEventListener("beforeunload",e=>{if($("operation-dialog").open){e.preventDefault();e.returnValue="";}});
-async function trackedRequest(path,body){
+async function trackedRequest(path,body,file=null){
   const operation=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,"0")).join("");
   let active=true,timer;
   const poll=async()=>{
@@ -73,7 +73,11 @@ async function trackedRequest(path,body){
     finally{if(active)timer=setTimeout(poll,700);}
   };
   timer=setTimeout(poll,150);
-  try{return await api(path,{...body,operation});}
+  try{if(!file)return await api(path,{...body,operation});
+    const response=await fetch(path,{method:"POST",headers:{"Content-Type":"application/zip","X-ProxyForge-Operation":operation},body:file});
+    const result=await response.json();if(response.status===401){window.location.replace("/");throw new Error("Sesión caducada.");}
+    if(!response.ok)throw new Error(result.error||"Error de importación");return result;
+  }
   finally{active=false;clearTimeout(timer);}
 }
 function invalidate() { $("download").hidden = true; $("download").removeAttribute("href"); }
@@ -357,6 +361,32 @@ $("open-token-bank").onclick=()=>run(async()=>{$("token-bank-search").value="";$
 $("close-token-bank").onclick=()=>$("token-bank-dialog").close();
 $("token-bank-search").oninput=drawTokenBank;
 $("token-bank-filter").onchange=drawTokenBank;
+function collectionDialog(importing){
+  $("collection-title").textContent=importing?"Importar colección":"Exportar colección";
+  $("collection-export-panel").hidden=importing;$("collection-import-panel").hidden=!importing;
+  $("collection-file").value="";$("collection-dialog").showModal();
+}
+$("export-collection").onclick=()=>collectionDialog(false);
+$("import-collection").onclick=()=>collectionDialog(true);
+$("close-collection").onclick=()=>$("collection-dialog").close();
+$("confirm-export").onclick=()=>{
+  const link=el("a");link.href="/api/collection/export?full="+($("collection-full").checked?"1":"0");
+  link.download="proxyforge-collection.zip";document.body.append(link);link.click();link.remove();$("collection-dialog").close();
+};
+$("confirm-import").onclick=async()=>{
+  const file=$("collection-file").files[0];if(!file){$("collection-file").focus();return;}
+  const settings=$("collection-settings").checked;
+  $("collection-dialog").close();
+  const result=await run(async()=>{
+    const r=await trackedRequest("/api/collection/import?settings="+(settings?"1":"0"),{},file);
+    displayPreferences(await api("/api/preferences"));await refresh();
+    for(const project of r.imported)selected.add(project.id);
+    if(r.imported.length)await openProject(r.imported[0].id);
+    invalidate();drawProjects();
+    return r;
+  },"Importando colección",true);
+  if(result){$("collection-result").textContent=result.imported.length+" proyectos importados · "+result.skipped.length+" ya existentes · "+result.missing+" referencias faltantes"+(result.errors.length?" · "+result.errors.length+" incidencias: "+result.errors.slice(0,3).join("; "):"");}
+};
 $("new-custom").onclick=()=>{$("new-custom-name").value="";$("new-custom-dialog").showModal();$("new-custom-name").focus();};
 $("close-custom").onclick=()=>$("new-custom-dialog").close();
 $("new-custom-form").onsubmit=e=>{e.preventDefault();run(async()=>{
@@ -531,6 +561,7 @@ $("user-preferences-form").onsubmit=e=>{e.preventDefault();run(async()=>{
 $("logout").onclick=()=>run(async()=>{await api("/api/logout",{});window.location.replace("/");},"Cerrando sesión…");
 run(async()=>{
   const me=await api("/api/me");multiuser=me.multiuser;
+  $("import-collection").hidden=!multiuser;
   displayPreferences(await api("/api/preferences"));
   $("account-name").hidden=!multiuser;$("account-name").textContent="Usuario: "+me.username;$("logout").hidden=!multiuser;
   await refresh();if(projects.length){selected.add(projects[0].id);await openProject(projects[0].id);}

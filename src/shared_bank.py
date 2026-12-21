@@ -17,12 +17,12 @@ from .art_style import style_rank, option_language
 
 
 class SharedBank:
-    def __init__(self, directory):
+    def __init__(self, directory, preview_dir=None):
         self.directory = Path(directory).resolve()
         self.assets = self.directory / "images"
         self.assets.mkdir(parents=True, exist_ok=True)
         self.index = self.directory / "variants.json"
-        self.previews = PreviewCache(self.directory / ".preview-cache")
+        self.previews = PreviewCache(preview_dir if preview_dir is not None else self.directory / ".preview-cache")
         self.lock = RLock()
         self.records = json.loads(self.index.read_text(encoding="utf-8")) if self.index.exists() else {}
         self.by_key = {}

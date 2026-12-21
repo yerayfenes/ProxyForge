@@ -41,7 +41,7 @@ class Soriano:
     # is supported by the immutable multi-user bank, not by the legacy bank.
     independent_art = False
 
-    def __init__(self, root: Path = Path("."), strategy=None):
+    def __init__(self, root: Path = Path("."), strategy=None, bulk_dir=None):
         self.root = root
         # Bounded parallel I/O; no CPU-count-sized flood of remote API calls.
         try:
@@ -55,11 +55,15 @@ class Soriano:
         self.strategy = strategy if strategy is not None else MTGStrategy(min_request_interval=0.2)
         self.cache = self.output / "images"
         self.cache.mkdir(parents=True, exist_ok=True)
-        self.downloads = self.cache / '.downloads'
-        self.downloads.mkdir(exist_ok=True)
+        self.bulk_dir = Path(bulk_dir) if bulk_dir is not None else self.output
+        self.order_dir = self.bulk_dir / "mtg"
+        self.transfer_dir = self.bulk_dir / "transfers"
+        self.transfer_dir.mkdir(parents=True, exist_ok=True)
+        self.downloads = (self.bulk_dir / "downloads" if bulk_dir is not None else self.cache / ".downloads")
+        self.downloads.mkdir(parents=True, exist_ok=True)
         self.previews = self.preview_cache()
         self.exporter = Exporter(
-            self.strategy, str(self.output / "mtg"), soriano=True, shared_images_dir=self.downloads,
+            self.strategy, str(self.order_dir), soriano=True, shared_images_dir=self.downloads,
             strategy_factory=lambda name: self.local_strategy()
             if name == "local" else self.strategy,
         )
@@ -1519,7 +1523,7 @@ class Soriano:
                 notify("Comprobando imágenes y PDF existente", i, len(images))
         signature = digest.hexdigest()[:20]
         job = "pedido_" + signature
-        path = self.output / "mtg" / job / ("soriano_" + job + ".pdf")
+        path = self.order_dir / job / ("soriano_" + job + ".pdf")
         if path.is_file() and path.stat().st_size >= 11:
             with path.open("rb") as pdf:
                 if pdf.read(5) == b"%PDF-":
@@ -1535,7 +1539,9 @@ class Soriano:
     def order_path(self, job):
         if not re.fullmatch(r"pedido_[a-f0-9]{20}", job):
             raise ValueError("Pedido no válido.")
-        path = self.output / "mtg" / job / ("soriano_" + job + ".pdf")
+        path = self.order_dir / job / ("soriano_" + job + ".pdf")
+        if not path.is_file():
+            path = self.output / "mtg" / job / ("soriano_" + job + ".pdf")
         if not path.is_file():
             raise ValueError("PDF no encontrado.")
         return path

@@ -10,12 +10,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import RLock, BoundedSemaphore
 from contextlib import nullcontext
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.parse import parse_qs, urlsplit
 
 from .soriano import Soriano
 from .multiuser import UserLibrary
 from .accounts import SESSION_SECONDS
 from .progress import ProgressRegistry
+from .portable import export_collection, import_collection, MAX_UPLOAD
 
 STATIC = Path(__file__).parent / "web"
 MAX_BODY = 40 * 1024 * 1024
@@ -77,7 +79,8 @@ def handler_for(app, secure_cookie=True):
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("X-Frame-Options", "DENY")
             if download:
-                self.send_header("Content-Disposition", 'attachment; filename="pedido_soriano.pdf"')
+                filename = download if isinstance(download, str) else "pedido_soriano.pdf"
+                self.send_header("Content-Disposition", 'attachment; filename="' + filename + '"')
             self.end_headers()
             with path.open("rb") as f:
                 while chunk := f.read(1024 * 1024):
@@ -129,6 +132,11 @@ def handler_for(app, secure_cookie=True):
                     self.preview(self.app.token_bank_image(parts[2], parts[3], parts[4]), trimmed=True)
                 elif len(parts) == 4 and parts[:2] == ["api", "projects"] and parts[3] == "common-back":
                     self.preview(self.app.get(parts[2]).common_back)
+                elif parts == ["api", "collection", "export"]:
+                    with TemporaryDirectory(dir=self.app.transfer_dir) as directory:
+                        path = Path(directory) / "proxyforge-collection.zip"
+                        export_collection(self.app, path, full=query.get("full", ["0"])[0] == "1")
+                        self.file(path, download="proxyforge-collection.zip")
                 elif parts == ["api", "projects"]:
                     self.json([self.app.summary(p) for p in self.app.store.list()])
                 elif parts == ["api", "preferences"]:
@@ -160,7 +168,55 @@ def handler_for(app, secure_cookie=True):
                 self.json({"error": "Error interno. Consulta la terminal."}, 500)
 
         def do_POST(self):
-            self._post()
+            if urlsplit(self.path).path == "/api/collection/import":
+                self._import_collection()
+            else:
+                self._post()
+
+        def _import_collection(self):
+            operation = None
+            try:
+                origin = self.headers.get("Origin")
+                if origin and urlsplit(origin).netloc != self.headers.get("Host"):
+                    self.json({"error": "Origen no autorizado."}, 403)
+                    return
+                if not self.authorize():
+                    return
+                if not multi:
+                    raise ValueError("La importación portable requiere el modo multiusuario.")
+                if self.headers.get_content_type() != "application/zip":
+                    raise ValueError("Se requiere un archivo ZIP.")
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 0 < size <= MAX_UPLOAD:
+                    raise ValueError("Paquete vacío o superior a 2 GiB.")
+                identifier = self.headers.get("X-ProxyForge-Operation")
+                notify = operations.begin(self.username, identifier, "Importando colección")
+                operation = identifier
+                with state_lock, self.app.request_lock:
+                    with TemporaryDirectory(dir=self.app.transfer_dir) as directory:
+                        path = Path(directory) / "upload.zip"
+                        remaining = size
+                        with path.open("wb") as target:
+                            while remaining:
+                                chunk = self.rfile.read(min(1024 * 1024, remaining))
+                                if not chunk:
+                                    raise ValueError("Transferencia incompleta.")
+                                target.write(chunk)
+                                remaining -= len(chunk)
+                                notify("Recibiendo colección", size-remaining, size)
+                        report = import_collection(self.app, path,
+                            restore_settings=parse_qs(urlsplit(self.path).query).get("settings", ["1"])[0] == "1",
+                            progress=notify)
+                        self.json(report)
+            except (ValueError, OSError, KeyError, TypeError) as exc:
+                self.json({"error": str(exc)}, 400)
+            except Exception:
+                log.exception("Collection import failed")
+                self.json({"error": "Error importando la colección. Consulta la terminal."}, 500)
+            finally:
+                if operation:
+                    operations.finish(self.username, operation)
+
 
         def _post(self):
             operation = None

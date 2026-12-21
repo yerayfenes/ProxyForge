@@ -10,6 +10,7 @@ services:
       - "${PROXYFORGE_BIND_IP:-127.0.0.1}:8501:8501"
     environment:
       PROXYFORGE_MULTIUSER: "1"
+      PROXYFORGE_BULK_DIR: /app/output/nas-work
       PROXYFORGE_SECURE_COOKIE: "${PROXYFORGE_SECURE_COOKIE:-1}"
       PROXYFORGE_WORKERS: "${PROXYFORGE_WORKERS:-12}"
       PROXYFORGE_PDF_WORKERS: "${PROXYFORGE_PDF_WORKERS:-4}"
@@ -18,12 +19,14 @@ services:
       - sh
       - -ec
       - |
-        if [ ! -f /app/output/shared-art/images/.proxyforge-nas ]; then
-          echo "TrueNAS image storage is missing its .proxyforge-nas marker." >&2
-          exit 1
-        fi
-        probe=$$(mktemp /app/output/shared-art/images/.proxyforge-write-XXXXXX)
-        rm -- "$$probe"
+        for directory in /app/output/shared-art/images /app/output/nas-work; do
+          if [ ! -f "$$directory/.proxyforge-nas" ]; then
+            echo "TrueNAS storage is missing its .proxyforge-nas marker: $$directory" >&2
+            exit 1
+          fi
+          probe=$$(mktemp "$$directory/.proxyforge-write-XXXXXX")
+          rm -- "$$probe"
+        done
         exec python -m src.server --host 0.0.0.0
     volumes:
       - type: bind
@@ -44,5 +47,11 @@ services:
       - type: bind
         source: "${PROXYFORGE_NAS_IMAGES_DIR:?Set the mounted TrueNAS images directory}"
         target: /app/output/shared-art/images
+        bind:
+          create_host_path: false
+
+      - type: bind
+        source: "${PROXYFORGE_NAS_WORK_DIR:?Set the mounted TrueNAS work directory}"
+        target: /app/output/nas-work
         bind:
           create_host_path: false
