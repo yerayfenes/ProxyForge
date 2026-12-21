@@ -357,7 +357,8 @@ class MTGStrategy(TCGStrategy):
         if checked.requires_back:
             return checked
         data = self._resolve_card(card.name, f"{edition}:{number}")
-        if (not data or not _official_readable(data) or not _names_match(data, clean)
+        if (not data or data.get("digital") or ("games" in data and "paper" not in (data.get("games") or []))
+                or not _official_readable(data) or not _names_match(data, clean)
                 or str(data.get("set", "")).casefold() != edition.casefold()
                 or _collector_key(str(data.get("collector_number", ""))) != _collector_key(number)):
             return None
@@ -426,10 +427,11 @@ class MTGStrategy(TCGStrategy):
         def physical(value):
             return (value is not None and _names_match(value, clean_name)
                     and not value.get("digital")
-                    and ("games" not in value or "paper" in value["games"]))
+                    and ("games" not in value or "paper" in (value.get("games") or [])))
 
         def exact(value):
             return (physical(value)
+                    and value.get("image_status") != "missing"
                     and (not expected_set or str(value.get("set", "")).lower() == expected_set.lower())
                     and (not expected_number or _collector_key(str(value.get("collector_number", "")))
                          == _collector_key(expected_number)))
@@ -441,11 +443,13 @@ class MTGStrategy(TCGStrategy):
             if not expected_set and not expected_number:
                 return None
             fallback = self._resolve_card(clean_name, None)
-            if not physical(fallback) or not _official_readable(fallback):
+            if (not physical(fallback) or not _official_readable(fallback)
+                    or fallback.get("image_status") == "missing"):
                 safe_name = clean_name.replace('"', '')
                 fallback = next((value for value in self._search_all_prints(
                     f'!"{safe_name}" game:paper lang:en')
-                    if physical(value) and _official_readable(value)), None)
+                    if physical(value) and _official_readable(value)
+                    and value.get("image_status") != "missing"), None)
             if fallback is None or not physical(fallback):
                 return None
             # A previously verified double-faced card still cannot be
@@ -1932,7 +1936,7 @@ def _parse_card_reference(card_name: str) -> tuple[str, str | None, str | None]:
 
 
 _SET_CODE = r"[a-z0-9]{2,5}"
-_COLLECTOR = r"(?:\d{1,4}[a-z\u2605]{0,2}|\u2605)"
+_COLLECTOR = r"(?:\d{1,12}[a-z\u2605]{0,2}|\u2605)"
 _SET_COLLECTOR_JOINED = re.compile(
     rf"^(?P<set>{_SET_CODE})\s*[:\-#]\s*(?P<collector>{_COLLECTOR})$",
     re.IGNORECASE,
