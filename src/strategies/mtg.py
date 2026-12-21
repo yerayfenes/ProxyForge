@@ -67,11 +67,13 @@ import json
 import logging
 import re
 import time
+from threading import Lock, RLock, local
 from pathlib import Path
 from typing import Any
 
 import requests
 
+from ..art_style import style_rank, language_status, readable_option
 from ..models import ArtOption, DeckCard
 from .base import TCGStrategy
 
@@ -171,7 +173,10 @@ class MTGStrategy(TCGStrategy):
         self._mpc_search_cache: dict[str, list[str]] = {}
         self._mpc_card_cache: dict[str, dict[str, Any] | None] = {}
         self._mpc_dfc_pairs: dict[str, str] | None = None
-        self._session = requests.Session()
+        self._sessions = local()
+        self._session_override = None
+        self._api_lock = Lock()
+        self._mpc_lock = RLock()
         self._session.headers.update(
             {
                 # Scryfall asks for an identifying User-Agent and an Accept header.
@@ -183,6 +188,307 @@ class MTGStrategy(TCGStrategy):
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+    @property
+    def _session(self):
+        # Requests sessions own connection pools and mutable cookie jars.
+        # Each worker gets its own, while request pacing is shared.
+        if self._session_override is not None:
+            return self._session_override
+        session = getattr(self._sessions, "session", None)
+        if session is None:
+            session = requests.Session()
+            session.headers.update({"User-Agent": "tgc-card-image-downloader/1.0",
+                                    "Accept": "application/json"})
+            self._sessions.session = session
+        return session
+
+    @_session.setter
+    def _session(self, value):
+        # Preserve the injectable HTTP test client used by existing tests.
+        self._session_override = value
+
+    def prefetch_soriano_metadata(self, cards):
+        """Resolve exact printings and plain names using Scryfall collection.
+
+        A missing/failed collection item is not cached: normal name/collector
+        lookups can still recover it. Do not cache ambiguous set-only/variant
+        requests or bypass a requested language.
+        """
+        if self.language:
+            return
+        requests_by_id = {}
+        for card in cards:
+            art = card.art
+            if _mpc_identifier(art) is not None or (art or "").startswith("file:"):
+                art = None
+            art = _effective_art(card.name, _scryfall_art(art))
+            _, _, variant, mode = _parse_mtg_art(art)
+            if variant or mode == "base":
+                continue
+            clean, edition, number = _printing_target(card.name, art)
+            key = (_normalize(card.name), art)
+            if key in self._card_cache or (edition and not number):
+                continue
+            identifier = (edition.lower(), _collector_key(number)) if edition and number else (_normalize(clean),)
+            requests_by_id.setdefault(identifier, []).append((key, clean, edition, number))
+        identifiers = list(requests_by_id)
+        for start in range(0, len(identifiers), 75):
+            batch = identifiers[start:start+75]
+            payload = [{"set": k[0], "collector_number": requests_by_id[k][0][3]} if len(k)==2
+                       else {"name": requests_by_id[k][0][1]} for k in batch]
+            self._throttle()
+            try:
+                response = self._session.post(f"{self.api_url}/cards/collection",
+                                              json={"identifiers": payload}, timeout=self.timeout)
+                if response.status_code == 429:
+                    delay = _parse_retry_after(response.headers.get("Retry-After"), self.RATE_LIMIT_RETRY_SECONDS)
+                    with self._api_lock:
+                        self._last_request_at = max(self._last_request_at, time.monotonic() + delay - self.min_request_interval)
+                    return
+                if response.status_code != 200:
+                    continue
+                data = response.json().get("data", [])
+            except (requests.RequestException, ValueError, AttributeError):
+                continue
+            for value in data:
+                if not isinstance(value, dict):
+                    continue
+                edition, number = value.get("set"), value.get("collector_number")
+                exact = (str(edition).lower(), _collector_key(str(number)))
+                for identifier in batch:
+                    if len(identifier) == 2 and identifier != exact:
+                        continue
+                    for key, clean, want_set, want_number in requests_by_id[identifier]:
+                        if not _names_match(value, clean):
+                            continue
+                        self._card_cache[key] = value
+                        # Both physical faces subsequently use this exact
+                        # printing; reuse the same metadata instead of fetching twice.
+                        if edition and number and value.get("name"):
+                            canonical = f"{value['name']} ({edition}) {number}"
+                            self._card_cache[(_normalize(canonical), f"{edition}:{number}")] = value
+
+    def allow_english_art(self, name, art):
+        """Check language before even a cached download may be reused."""
+        if self.language or (art or "").startswith("file:"):
+            return True
+        identifier = _mpc_identifier(art)
+        if identifier:
+            card = self._mpc_card(identifier)
+            return card is None or self._mpc_readable(card)
+        data = self._resolve_card(name, _effective_art(name, _scryfall_art(art)))
+        return data is None or _official_readable(data)
+
+    def has_exact_art(self, art):
+        identifier = _mpc_identifier(art)
+        if identifier is None:
+            return True
+        card = self._mpc_card(identifier)
+        return bool(card and self._mpc_image_url(card) and self._mpc_readable(card))
+
+    def manual_token_reference(self, name):
+        """Resolve only token printings, never a regular card of the same name."""
+        from ..tokens import _signature, _reference
+        clean, edition, number = _parse_card_reference(name)
+        if edition and number:
+            data = self._resolve_card(name, f"{edition}:{number}")
+            prints = [data] if data and str(data.get("set", "")).lower() == edition.lower() and _collector_key(str(data.get("collector_number", ""))) == _collector_key(number) else []
+        else:
+            safe = clean.replace('"', '')
+            query = f'!"{safe}" include:extras'
+            if edition:
+                query += f" e:{edition}"
+            prints = self._search_all_prints(query)
+        unique = {}
+        for data in prints:
+            if (data.get("layout") not in ("token", "double_faced_token", "emblem")
+                    and not str(data.get("type_line", "")).startswith(("Token", "Emblem"))):
+                continue
+            if not _names_match(data, clean) or not data.get("set") or data.get("collector_number") is None:
+                continue
+            unique.setdefault(_signature(data), data)
+        if not unique:
+            raise ValueError(f"No se encontró la ficha {name}. Usa una referencia exacta o custom: {name} para subir tu imagen.")
+        if len(unique) > 1:
+            choices = "; ".join(f"{_reference(c)} ({c.get('power', '')}/{c.get('toughness', '')} {c.get('oracle_text') or ''})" for c in list(unique.values())[:12])
+            raise ValueError(f"Ficha ambigua: {name}. Elige una referencia exacta: {choices}")
+        data = next(iter(unique.values()))
+        return DeckCard(name=_reference(data), quantity=1,
+                        art=f"scryfall:{data['set']}:{data['collector_number']}",
+                        requires_back=data.get("layout") == "double_faced_token")
+
+    def review_art_languages(self, refs):
+        """Inspect exact selected artwork metadata, not image pixels."""
+        ids = list(dict.fromkeys(i for _, art in refs if (i := _mpc_identifier(art))))
+        documents = {c.get("identifier"): c for c in self._mpc_cards(ids)}
+        result = {}
+        for name, art in refs:
+            identifier = _mpc_identifier(art)
+            if identifier:
+                data = documents.get(identifier)
+                result[(name, art)] = _mpc_language(data) if data else "unknown"
+                continue
+            edition, number, _, _ = _parse_mtg_art(_scryfall_art(art))
+            if not edition or not number:
+                result[(name, art)] = "unknown"
+                continue
+            clean = _parse_card_reference(name)[0]
+            data = self._lookup_scryfall_collector(edition, number, clean)
+            if not data:
+                result[(name, art)] = "unknown"
+            elif data.get("textless"):
+                result[(name, art)] = "textless"
+            else:
+                result[(name, art)] = language_status(data.get("lang"))
+        return result
+
+    def preferred_import_printing(self, card):
+        """Try the imported printing before personal style, for a new image.
+
+        Exact community scans must have the same set AND collector. Prefer
+        verified English official art over an unlabelled community match.
+        """
+        clean, edition, number = _printing_target(card.name, _scryfall_art(card.art))
+        if not edition or not number:
+            return None
+        checked = self.soriano_faces(card)
+        if checked is None:
+            return None
+        if checked.requires_back:
+            return checked
+        data = self._resolve_card(card.name, f"{edition}:{number}")
+        if (not data or data.get("digital") or ("games" in data and "paper" not in (data.get("games") or []))
+                or not _official_readable(data) or not _names_match(data, clean)
+                or str(data.get("set", "")).casefold() != edition.casefold()
+                or _collector_key(str(data.get("collector_number", ""))) != _collector_key(number)):
+            return None
+        # The official image is the closest reliable representation of the
+        # Archidekt selection; style proxies can change its illustration.
+        if self._extract_image_url(data):
+            return checked.model_copy(update={"art": f"scryfall:{edition}:{number}"})
+        return None
+
+    def preferred_new_card(self, card, preference):
+        """Choose a new single-face image without honoring imported art edition.
+
+        Verify the original physical layout first. DFCs and explicit file
+        choices stay pinned, and token callers do not use this method.
+        """
+        checked = self.soriano_faces(card)
+        if checked is None or checked.requires_back or (card.art or "").startswith("file:"):
+            return card if checked is None else checked
+        clean = _parse_card_reference(card.name)[0]
+        options = [o for c in self._mpc_ranked_cards(clean)
+                   if not _is_mpc_stand_in(c) and (o := _mpc_art_option(c)) is not None
+                   and readable_option(o)]
+        best = max(options, key=lambda o: style_rank(o, preference), default=None)
+        if best and style_rank(best, preference)[:3] == (True, True, True) and (
+                not preference.get("source") or style_rank(best, preference)[3]):
+            return checked.model_copy(update={"art": best.value})
+        # Search English official alternatives, independently of imported set.
+        # Only do this extra lookup when MPC has no matching readable frame.
+        prints = self._search_all_prints(f'!"{clean}" lang:en')
+        candidates = [(o, c) for c in prints if _names_match(c, clean)
+                      and _official_readable(c)
+                      and (o := _art_option(c)) is not None and readable_option(o)]
+        if candidates:
+            option, data = max(candidates, key=lambda pair: style_rank(pair[0], preference))
+            if best is None or style_rank(option, preference) > style_rank(best, preference):
+                self._card_cache[(_normalize(card.name), option.value)] = data
+                return checked.model_copy(update={"art": "scryfall:" + option.value})
+        if best and style_rank(best, preference)[:2] == (True, True):
+            return checked.model_copy(update={"art": best.value})
+        # Last resort: preserve verified metadata and use the original official
+        # printing rather than an arbitrary or non-English community proxy.
+        return checked
+
+    def prefetch_art_catalog(self, names):
+        """Prime MPC's batched search and document cache for a gallery scan."""
+        clean = list(dict.fromkeys(_parse_card_reference(n)[0] for n in names))
+        self._mpc_search_many(clean)
+        ids = [i for name in clean for i in self._mpc_search_cache.get(_normalize(name), [])]
+        self._mpc_cards(ids)
+        self._scryfall_set_names()
+
+    def soriano_faces(self, card: DeckCard) -> DeckCard | None:
+        """Verify the physical faces before a common reverse may be used.
+
+        For real double-faced cards, pin the same official Scryfall printing
+        for both faces. Never substitute an unrelated MPC back or a common
+        proxy back. Missing metadata fails closed in the Soriano exporter.
+        """
+        art = card.art
+        if _mpc_identifier(art) is not None or (art or "").startswith("file:"):
+            art = None
+        art = _effective_art(card.name, _scryfall_art(art))
+        data = self._resolve_card(card.name, art)
+        clean_name, expected_set, expected_number = _printing_target(card.name, art)
+
+        def physical(value):
+            return (value is not None and _names_match(value, clean_name)
+                    and not value.get("digital")
+                    and ("games" not in value or "paper" in (value.get("games") or [])))
+
+        def exact(value):
+            return (physical(value)
+                    and value.get("image_status") != "missing"
+                    and (not expected_set or str(value.get("set", "")).lower() == expected_set.lower())
+                    and (not expected_number or _collector_key(str(value.get("collector_number", "")))
+                         == _collector_key(expected_number)))
+
+        # A digital-only or unavailable printing is not a usable print
+        # identity. Resolve the same card by name, never a fuzzy different
+        # card. Keep an explicitly selected MPC/local image, not a bad set pin.
+        if not exact(data):
+            if not expected_set and not expected_number:
+                return None
+            fallback = self._resolve_card(clean_name, None)
+            if (not physical(fallback) or not _official_readable(fallback)
+                    or fallback.get("image_status") == "missing"):
+                safe_name = clean_name.replace('"', '')
+                fallback = next((value for value in self._search_all_prints(
+                    f'!"{safe_name}" game:paper lang:en')
+                    if physical(value) and _official_readable(value)
+                    and value.get("image_status") != "missing"), None)
+            if fallback is None or not physical(fallback):
+                return None
+            # A previously verified double-faced card still cannot be
+            # downgraded; both faces will be pinned below when applicable.
+            logger.info("Ignoring unavailable/non-paper printing for '%s'; using '%s'",
+                        card.name, clean_name)
+            data = fallback
+            self._card_cache[(_normalize(clean_name), None)] = data
+            keep_art = _mpc_identifier(card.art) is not None or (card.art or "").startswith("file:")
+            card = card.model_copy(update={"name": clean_name,
+                                           "art": card.art if keep_art else None})
+            expected_set = expected_number = None
+        faces = data.get("card_faces") or []
+        physical_double = data.get("layout") in (
+            "transform", "modal_dfc", "double_faced_token", "reversible_card"
+        ) or (len(faces) > 1 and bool(faces[1].get("image_uris")))
+        if physical_double:
+            edition = data.get("set")
+            number = data.get("collector_number")
+            if not edition or number is None:
+                return None
+            if expected_set and edition.lower() != expected_set.lower():
+                return None
+            if expected_number and _collector_key(str(number)) != _collector_key(str(expected_number)):
+                return None
+            # The full oracle name and exact printing make the two downloads
+            # reproducible, including when a deck lists just the front name.
+            name = data.get("name") or card.name
+            return card.model_copy(update={
+                "name": f"{name} ({edition}) {number}",
+                "art": f"scryfall:{edition}:{number}",
+                "back_name": None, "back_art": None,
+                "front_only": False, "requires_back": True,
+            })
+        if card.requires_back:
+            # Previously verified DFC metadata cannot be silently downgraded.
+            return None
+        return card.model_copy(update={"front_only": False})
+
     def fetch_card_image(
         self,
         card_name: str,
@@ -194,6 +500,9 @@ class MTGStrategy(TCGStrategy):
         identifier = _mpc_identifier(art)
         if identifier is not None:
             card = self._mpc_card(identifier)
+            if card is not None and not self._mpc_readable(card):
+                logger.warning("Rejected non-English/textless MPC art %s for %s", identifier, card_name)
+                return False
             pinned_url = self._mpc_image_url(card) if card is not None else None
             if pinned_url:
                 _log_mpc_choice(card_name, card)
@@ -208,7 +517,7 @@ class MTGStrategy(TCGStrategy):
         # unless '[scryfall:<art>]' asks for the official Scryfall image.
         forced = _is_forced_scryfall(art)
         art = _scryfall_art(art)
-        # MPC images are English: a preferred language goes through Scryfall.
+        # Explicit non-English CLI preferences use official localized images.
         same = None if forced or self.language else self._mpc_same_printing(card_name, art)
         same_url = self._mpc_image_url(same) if same is not None else None
         if same_url:
@@ -245,7 +554,7 @@ class MTGStrategy(TCGStrategy):
         else:
             art = _effective_art(card_name, _scryfall_art(art))
         card = self._resolve_card(card_name, art)
-        if card is None:
+        if card is None or (not self.language and not _official_readable(card)):
             return False
         back_url = self._extract_back_image_url(card)
         if not back_url:
@@ -343,6 +652,16 @@ class MTGStrategy(TCGStrategy):
         if identifiers:
             self._mpc_cards(identifiers)
 
+    def reset_art_search(self):
+        """Forget failed/cached API lookups for an explicit new search."""
+        self._mpc_unreachable = False
+        self._mpc_search_cache.clear()
+        self._mpc_card_cache.clear()
+        self._card_cache.clear()
+        self._mpc_sources_cache = None
+        self._mpc_dfc_pairs = None
+        self._set_names = None
+
     def list_art_options(self, card_name: str) -> list[ArtOption]:
         """List every MPC Autofill art, then every Scryfall printing.
 
@@ -361,7 +680,8 @@ class MTGStrategy(TCGStrategy):
             prints = self._search_all_prints(f'!"{clean_name}" include:extras')
         options.extend(_art_option(card) for card in prints)
         sets = self._scryfall_set_names()
-        return [_with_set_keywords(option, sets) for option in options if option is not None]
+        return [_with_set_keywords(option, sets) for option in options if option is not None
+                and (self.language or readable_option(option))]
 
     def _scryfall_set_names(self) -> dict[str, str]:
         """``{set code: set name}`` of every Scryfall set (fetched once per run).
@@ -442,8 +762,13 @@ class MTGStrategy(TCGStrategy):
         default art.
         """
         identifiers = self._mpc_search_identifiers(clean_name)
-        cards = [card for card in self._mpc_cards(identifiers) if self._mpc_image_url(card)]
-        return sorted(cards, key=lambda card: (_is_mpc_stand_in(card), -_mpc_dpi(card)))
+        cards = [card for card in self._mpc_cards(identifiers)
+                 if self._mpc_image_url(card) and self._mpc_readable(card)]
+        return sorted(cards, key=lambda card: (_is_mpc_stand_in(card),
+                      _mpc_language(card) != "english", -_mpc_dpi(card)))
+
+    def _mpc_readable(self, card):
+        return bool(self.language or _mpc_language(card) in ("english", "unknown"))
 
     def _lookup_mpc_back(self, clean_name: str) -> tuple[str | None, str | None]:
         """Resolve a double-faced back via MPC ``DFCPairs``.
@@ -517,7 +842,7 @@ class MTGStrategy(TCGStrategy):
                     "minimumDPI": 0,
                     "maximumDPI": 1500,
                     "maximumSize": 30,
-                    "languages": [],
+                    "languages": [self.language or "en"],
                     "includesTags": [],
                     "excludesTags": [],
                 },
@@ -640,34 +965,35 @@ class MTGStrategy(TCGStrategy):
         spaced by ``mpc_min_request_interval`` and a 429 waits for the
         advertised delay before retrying.
         """
-        if self._mpc_unreachable:
-            return None
-        url = f"{self.mpc_url}{endpoint}"
-        for attempt in range(self.MPC_RATE_LIMIT_RETRIES + 1):
-            self._mpc_throttle()
-            try:
-                if method == "POST":
-                    resp = self._session.post(url, json=payload, timeout=self.timeout)
-                else:
-                    resp = self._session.get(url, timeout=self.timeout)
-            except requests.RequestException as exc:
-                logger.warning("MPC Autofill request to %s failed: %s", endpoint, exc)
-                if isinstance(exc, (requests.ConnectionError, requests.Timeout)):
-                    # Host unreachable: don't wait out the timeout on every card.
-                    self._mpc_unreachable = True
-                    logger.warning("MPC Autofill unreachable; using Scryfall only for this run")
+        with self._mpc_lock:
+            if self._mpc_unreachable:
                 return None
-            if resp.status_code != 429 or attempt == self.MPC_RATE_LIMIT_RETRIES:
-                return resp
-            retry_after = min(
-                _parse_retry_after(resp.headers.get("Retry-After"), self.MPC_RATE_LIMIT_RETRY_SECONDS),
-                self.MPC_MAX_RETRY_SECONDS,
-            )
-            logger.warning(
-                "MPC Autofill rate limit hit for %s; retrying in %.0fs", endpoint, retry_after
-            )
-            time.sleep(retry_after)
-        return None
+            url = f"{self.mpc_url}{endpoint}"
+            for attempt in range(self.MPC_RATE_LIMIT_RETRIES + 1):
+                self._mpc_throttle()
+                try:
+                    if method == "POST":
+                        resp = self._session.post(url, json=payload, timeout=self.timeout)
+                    else:
+                        resp = self._session.get(url, timeout=self.timeout)
+                except requests.RequestException as exc:
+                    logger.warning("MPC Autofill request to %s failed: %s", endpoint, exc)
+                    if isinstance(exc, (requests.ConnectionError, requests.Timeout)):
+                        # Host unreachable: don't wait out the timeout on every card.
+                        self._mpc_unreachable = True
+                        logger.warning("MPC Autofill unreachable; using Scryfall only for this run")
+                    return None
+                if resp.status_code != 429 or attempt == self.MPC_RATE_LIMIT_RETRIES:
+                    return resp
+                retry_after = min(
+                    _parse_retry_after(resp.headers.get("Retry-After"), self.MPC_RATE_LIMIT_RETRY_SECONDS),
+                    self.MPC_MAX_RETRY_SECONDS,
+                )
+                logger.warning(
+                    "MPC Autofill rate limit hit for %s; retrying in %.0fs", endpoint, retry_after
+                )
+                time.sleep(retry_after)
+            return None
 
     def _mpc_throttle(self) -> None:
         """Enforce the minimum interval between MPC Autofill requests."""
@@ -696,6 +1022,9 @@ class MTGStrategy(TCGStrategy):
     def _resolve_image_url(self, card_name: str, art: str | None = None) -> str | None:
         card = self._resolve_card(card_name, art)
         if card is not None:
+            if not self.language and not _official_readable(card):
+                logger.warning("No readable English printing available for %s", card_name)
+                return None
             return self._extract_image_url(card)
         # Moxfield fallback (its results carry no back-face imagery).
         art_set, _, _, _ = _parse_mtg_art(art)
@@ -719,7 +1048,20 @@ class MTGStrategy(TCGStrategy):
             if card is not None and self.language:
                 card = self._localized_card(card, card_name)
             self._card_cache[key] = card
-        return self._card_cache[key]
+        card = self._card_cache[key]
+        if card is not None and not self.language and not _official_readable(card):
+            # The collection endpoint can return a localized printing too.
+            # Try its exact English counterpart; never relabel another
+            # printing or an unmatched double-faced pair as this one.
+            edition, number = card.get("set"), card.get("collector_number")
+            if edition and number is not None:
+                localized = self._api_get(f"/cards/{requests.utils.quote(str(edition))}/{requests.utils.quote(str(number))}/en", {})
+                if (localized and _official_readable(localized)
+                        and localized.get("set") == edition
+                        and str(localized.get("collector_number")) == str(number)
+                        and _names_match(localized, _parse_card_reference(card_name)[0])):
+                    self._card_cache[key] = card = localized
+        return card
 
     def _localized_card(self, card: dict[str, Any], card_name: str) -> dict[str, Any]:
         """The same printing in the preferred language, else the newest print
@@ -1130,10 +1472,11 @@ class MTGStrategy(TCGStrategy):
         """Enforce the minimum interval between Scryfall API requests."""
         if self.min_request_interval <= 0:
             return
-        wait = self.min_request_interval - (time.monotonic() - self._last_request_at)
-        if wait > 0:
-            time.sleep(wait)
-        self._last_request_at = time.monotonic()
+        with self._api_lock:
+            wait = self.min_request_interval - (time.monotonic() - self._last_request_at)
+            if wait > 0:
+                time.sleep(wait)
+            self._last_request_at = time.monotonic()
 
     def _api_get(self, endpoint: str, params: dict[str, str]) -> dict[str, Any] | None:
         """GET a Scryfall API endpoint, honoring rate limits and 429s."""
@@ -1148,6 +1491,8 @@ class MTGStrategy(TCGStrategy):
             logger.warning(
                 "Scryfall rate limit hit for %s; retrying in %.1fs", endpoint, retry_after
             )
+            with self._api_lock:
+                self._last_request_at = max(self._last_request_at, time.monotonic() + retry_after - self.min_request_interval)
             time.sleep(retry_after)
             resp = self._send_api_request(url, params)
             if resp is None:
@@ -1175,19 +1520,44 @@ class MTGStrategy(TCGStrategy):
             return None
 
     def _download_image(self, image_url: str, output_path: str) -> bool:
-        try:
-            resp = self._session.get(image_url, timeout=self.timeout, stream=True)
-        except requests.RequestException:
-            return False
-        if resp.status_code != 200:
-            return False
+        """Stream to a temporary file; a failed/partial transfer is never cached."""
         out = Path(output_path)
         out.parent.mkdir(parents=True, exist_ok=True)
-        with out.open("wb") as f:
-            for chunk in resp.iter_content(chunk_size=8192):
-                if chunk:
-                    f.write(chunk)
-        return out.exists() and out.stat().st_size > 0
+        tmp = out.with_suffix(out.suffix + ".part")
+        for attempt in range(2):
+            resp = None
+            try:
+                resp = self._session.get(image_url, timeout=self.timeout, stream=True)
+                if resp.status_code in (429, 503):
+                    delay = _parse_retry_after(resp.headers.get("Retry-After"), 2.0)
+                    # Don't hammer a throttled CDN or wait indefinitely.
+                    if attempt == 0 and delay <= 60:
+                        closer = getattr(resp, "close", None)
+                        if closer:
+                            closer()
+                        resp = None
+                        time.sleep(max(1, delay))
+                        continue
+                    return False
+                if resp.status_code != 200:
+                    return False
+                with tmp.open("wb") as file:
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        if chunk:
+                            file.write(chunk)
+                if tmp.stat().st_size <= 0:
+                    return False
+                tmp.replace(out)
+                return True
+            except (requests.RequestException, OSError):
+                if attempt == 0:
+                    time.sleep(0.5)
+            finally:
+                tmp.unlink(missing_ok=True)
+                closer = getattr(resp, "close", None)
+                if closer:
+                    closer()
+        return False
 
 
 # ----------------------------------------------------------------------
@@ -1196,7 +1566,7 @@ class MTGStrategy(TCGStrategy):
 _SET_ANNOTATION = re.compile(
     r"\s*(?:\*+\s*[A-Za-z0-9]{0,3}\s*\*+\s*)?"                  # premium marker, e.g. *F*
     r"(?:[\(\[]\s*(?P<set>[A-Za-z0-9]{1,8})\s*[\)\]]\s*)?"     # set code: (2x2) or [MH2]
-    r"(?:#?\s*(?P<collector>(?:\d{1,4}[A-Za-z\u2605]{0,2}|\u2605))\s*)?"  # collector number, e.g. 253s or 181a
+    r"(?:#?\s*(?P<collector>(?:(?(set)\d{1,12}|\d{1,4})[A-Za-z\u2605]{0,2}|\u2605))\s*)?"  # collector number, e.g. 253s or 181a
     r"(?:\*+\s*[A-Za-z0-9]{0,3}\s*\*+\s*)?"                    # premium marker, e.g. *F*
     r"$"
 )
@@ -1262,6 +1632,17 @@ def _log_mpc_choice(card_name: str, card: dict[str, Any]) -> None:
     )
 
 
+def _mpc_language(card):
+    tags = card.get("tags")
+    text = str(card.get("name") or "") + " " + " ".join(str(t) for t in tags) if isinstance(tags, list) else str(card.get("name") or "")
+    return language_status(card.get("language") or card.get("lang"), text)
+
+
+def _official_readable(card):
+    code = str(card.get("lang") or "").lower()
+    return code in ("", "en") and not bool(card.get("textless"))
+
+
 def _mpc_art_option(card: dict[str, Any]) -> ArtOption | None:
     """Build the art-picker option of one MPC Autofill image."""
     identifier = card.get("identifier")
@@ -1273,7 +1654,9 @@ def _mpc_art_option(card: dict[str, Any]) -> ArtOption | None:
     tags = card.get("tags")
     keywords = " ".join(str(tag) for tag in tags) if isinstance(tags, list) else ""
     return ArtOption(
-        value=f"{MPC_ART_PREFIX}{identifier}", label=label, image_url=image_url, keywords=keywords
+        value=f"{MPC_ART_PREFIX}{identifier}", label=label, image_url=image_url, keywords=keywords,
+        source=str(card.get("sourceName") or card.get("source") or ""),
+        language=str(card.get("language") or card.get("lang") or "")
     )
 
 
@@ -1502,8 +1885,13 @@ def _art_option(card: dict[str, Any]) -> ArtOption | None:
     if card.get("flavor_name") and card.get("name"):
         # Alternate-name printing (e.g. SLD "Chaos Emerald"): show the real card.
         label += f" · {card['name']}"
-    keywords = " ".join(str(card.get(key) or "") for key in ("artist", "frame", "released_at"))
-    return ArtOption(value=value, label=label, image_url=image_url, keywords=keywords)
+    keywords = " ".join(str(card.get(key) or "") for key in ("artist", "frame", "released_at", "lang"))
+    if card.get("lang") not in (None, "en"):
+        keywords += " non-English"
+    if card.get("textless"):
+        keywords += " textless"
+    return ArtOption(value=value, label=label, image_url=image_url, keywords=keywords,
+                     source=str(card.get("artist") or ""), language=str(card.get("lang") or ""))
 
 
 def _is_base_print(card: dict[str, Any]) -> bool:
@@ -1548,7 +1936,7 @@ def _parse_card_reference(card_name: str) -> tuple[str, str | None, str | None]:
 
 
 _SET_CODE = r"[a-z0-9]{2,5}"
-_COLLECTOR = r"(?:\d{1,4}[a-z\u2605]{0,2}|\u2605)"
+_COLLECTOR = r"(?:\d{1,12}[a-z\u2605]{0,2}|\u2605)"
 _SET_COLLECTOR_JOINED = re.compile(
     rf"^(?P<set>{_SET_CODE})\s*[:\-#]\s*(?P<collector>{_COLLECTOR})$",
     re.IGNORECASE,
@@ -1578,6 +1966,7 @@ def _card_names(card: dict[str, Any]) -> set[str]:
         for key in ("name", "flavor_name"):
             value = source.get(key)
             if isinstance(value, str):
+                names.add(_normalize(value))
                 names.update(_normalize(part) for part in value.split("//"))
     names.discard("")
     return names

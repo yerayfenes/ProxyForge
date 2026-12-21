@@ -11,6 +11,8 @@ class DeckCard(BaseModel):
 
     quantity: int = Field(gt=0, description="Number of copies of the card.")
     name: str = Field(min_length=1, description="Full card name.")
+    search_name: str | None = Field(default=None, description="Optional artwork lookup name; does not change the original deck reference.")
+    back_search_name: str | None = Field(default=None, description="Optional lookup name for an explicitly paired reverse.")
     foil: bool = Field(
         default=False,
         description="True when the decklist marks the card as foil/premium (e.g. a trailing '*F*').",
@@ -51,6 +53,8 @@ class DeckCard(BaseModel):
             "follows the front-face 'foil' flag so front/back pages stay aligned."
         ),
     )
+    custom_token_upload: bool = Field(default=False, description="An independently uploaded custom token, with its own reverse mode.")
+    requires_back: bool = Field(default=False, description="A real double-faced token must have both faces before printing.")
     front_only: bool = Field(
         default=False,
         description=(
@@ -84,6 +88,8 @@ class ArtOption(BaseModel):
     value: str = Field(description="'[art]' marker that selects this art (e.g. '2x2:117', 'enchanted').")
     label: str = Field(description="Human-readable description (set, number, variant...).")
     image_url: str = Field(description="Preview image URL of this art.")
+    source: str = Field(default="", description="Artwork contributor or provider.")
+    language: str = Field(default="", description="Provider language code; empty means unverified.")
     keywords: str = Field(
         default="",
         description="Extra text the art picker filter matches (tags, artist...), not displayed.",

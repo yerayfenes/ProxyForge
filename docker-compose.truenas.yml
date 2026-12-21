@@ -1,0 +1,64 @@
+# Docker Standalone / Portainer with a TrueNAS NFS mount on the Docker host.
+# Keep the existing in-container image paths: do not rewrite project JSON.
+services:
+  web:
+    image: proxyforge-server:local
+    build:
+      context: .
+    restart: unless-stopped
+    # Updates are managed from the Git stack, not by registry polling.
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+    # Preserve the legacy default; set both IDs to a dedicated non-root host account.
+    user: "${PROXYFORGE_UID:-0}:${PROXYFORGE_GID:-0}"
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${PROXYFORGE_BIND_IP:-127.0.0.1}:8501:8501"
+    environment:
+      PROXYFORGE_MULTIUSER: "1"
+      PROXYFORGE_BULK_DIR: /app/output/nas-work
+      PROXYFORGE_SECURE_COOKIE: "${PROXYFORGE_SECURE_COOKIE:-1}"
+      PROXYFORGE_WORKERS: "${PROXYFORGE_WORKERS:-12}"
+      PROXYFORGE_PDF_WORKERS: "${PROXYFORGE_PDF_WORKERS:-4}"
+    # Fail closed if the NAS is absent, uninitialized or not writable.
+    command:
+      - sh
+      - -ec
+      - |
+        for directory in /app/output/shared-art/images /app/output/nas-work; do
+          if [ ! -f "$$directory/.proxyforge-nas" ]; then
+            echo "TrueNAS storage is missing its .proxyforge-nas marker: $$directory" >&2
+            exit 1
+          fi
+          probe=$$(mktemp "$$directory/.proxyforge-write-XXXXXX")
+          rm -- "$$probe"
+        done
+        exec python -m src.server --host 0.0.0.0
+    volumes:
+      - type: bind
+        source: "${PROXYFORGE_DATA_DIR:-/opt/proxyforge}/input"
+        target: /app/input
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${PROXYFORGE_DATA_DIR:-/opt/proxyforge}/output"
+        target: /app/output
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${PROXYFORGE_DATA_DIR:-/opt/proxyforge}/data"
+        target: /app/data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${PROXYFORGE_NAS_IMAGES_DIR:?Set the mounted TrueNAS images directory}"
+        target: /app/output/shared-art/images
+        bind:
+          create_host_path: false
+
+      - type: bind
+        source: "${PROXYFORGE_NAS_WORK_DIR:?Set the mounted TrueNAS work directory}"
+        target: /app/output/nas-work
+        bind:
+          create_host_path: false

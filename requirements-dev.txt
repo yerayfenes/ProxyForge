@@ -1,2 +1,2 @@
--r requirements-web.txt
+-r requirements.txt
 pytest>=8.0.0
