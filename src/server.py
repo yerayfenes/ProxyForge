@@ -263,7 +263,12 @@ def handler_for(app, secure_cookie=True):
                     elif parts == ["api", "import"]:
                         results, errors = [], []
                         urls = list(dict.fromkeys(data.get("urls", [])))
-                        total = len(urls) + bool(data.get("text", "").strip())
+                        lists = data.get("lists", [])
+                        if not isinstance(lists, list) or len(lists) > 50 or any(not isinstance(row, dict) or not isinstance(row.get("text"), str) or not isinstance(row.get("name"), str) for row in lists):
+                            raise ValueError("Archivos de listas no válidos (máximo 50).")
+                        if data.get("text", "").strip():
+                            lists = [{"text": data["text"], "name": data.get("name", "mazo")}] + lists
+                        total = len(urls) + len(lists)
                         respect = data.get("respect_printing") is True
                         def deck_progress(number):
                             return lambda stage, done=0, count=0: notify(f"Mazo {number}/{total} · {stage}", done, count)
@@ -276,16 +281,17 @@ def handler_for(app, secure_cookie=True):
                                                     missing_entries=len(self.app.missing_indexes(project))))
                             except Exception as exc:
                                 errors.append(f"{url}: {exc}")
-                        if data.get("text", "").strip():
+                        for number, row in enumerate(lists, len(urls)+1):
                             try:
                                 report = {}
-                                project = self.app.add(text=data["text"], name=data.get("name", "mazo"),
+                                project = self.app.add(text=row["text"], name=row["name"][:200],
                                                   tokens=data.get("tokens", True), report=report, respect_printing=respect,
-                                                  progress=deck_progress(total) if operation else None)
+                                                  include_sideboard=data.get("include_sideboard") is True,
+                                                  progress=deck_progress(number) if operation else None)
                                 results.append(dict(self.app.summary(project), **report,
                                                     missing_entries=len(self.app.missing_indexes(project))))
                             except Exception as exc:
-                                errors.append(str(exc))
+                                errors.append(f"{row['name']}: {exc}")
                         notify("Importación finalizada", len(results)+len(errors), total)
                         self.json({"projects": results, "errors": errors})
                     elif multi and parts == ["api", "custom-token-bank", "share"]:

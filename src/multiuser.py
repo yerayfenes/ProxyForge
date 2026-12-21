@@ -294,21 +294,25 @@ class MultiUserSoriano(Soriano):
 
     def add_custom_token(self, p, data):
         p = super().add_custom_token(p, data)
-        self.remember_custom_token(p.resolved[-1])
+        record = self.remember_custom_token(p.resolved[-1])
+        if p.kind == "deck" and record:
+            self.public_tokens.save_record(record)
         return p
 
     def change_custom_token(self, p, i, data):
         self.remember_custom_token(self.index(p, i))
         p = super().change_custom_token(p, i, data)
-        self.remember_custom_token(self.index(p, i))
+        record = self.remember_custom_token(self.index(p, i))
+        if p.kind == "deck" and record:
+            self.public_tokens.save_record(record)
         return p
 
     def discover_private_tokens(self):
         # Backfill existing projects (including archived ones) without sharing.
         archived = self.output / "deleted-projects"
         for project in self.store.list() + ProjectStore(archived).list():
-            if project.kind == "custom_tokens":
-                for item in project.resolved:
+            for i, item in enumerate(project.resolved):
+                if project.kind == "custom_tokens" or (i >= project.token_start and custom_token_name(item.card.name)):
                     self.remember_custom_token(item)
 
     def token_bank_options(self):
@@ -341,9 +345,11 @@ class MultiUserSoriano(Soriano):
         return self.public_tokens.save_record(record)
 
     def share_project_token(self, p, index):
-        if p.kind != "custom_tokens":
-            raise ValueError("Abre un proyecto de fichas personalizadas.")
-        record = self.remember_custom_token(self.index(p, int(index)))
+        index = int(index)
+        item = self.index(p, index)
+        if p.kind != "custom_tokens" and (index < p.token_start or not custom_token_name(item.card.name)):
+            raise ValueError("Selecciona una ficha personalizada.")
+        record = self.remember_custom_token(item)
         if not record:
             raise ValueError("La ficha no tiene todas sus imágenes.")
         return self.share_bank_token(record["id"])
@@ -369,9 +375,8 @@ class MultiUserSoriano(Soriano):
                             back_name=back_name, back_art=back_art),
                             front_path=front, back_path=back)
         p.resolved.append(item)
-        if p.kind == "custom_tokens":
-            self.remember_custom_token(item)
-        else:
+        self.remember_custom_token(item)
+        if p.kind != "custom_tokens":
             self.publish(item, True, "front")
             if back:
                 self.publish(item, True, "back")

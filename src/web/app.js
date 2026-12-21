@@ -2,7 +2,7 @@
 const $ = id => document.getElementById(id);
 let projects = [], selected = new Set(), current = null, showTokens = false;
 let multiuser=false;
-let activeStyle=null, tokenBank=[];
+let activeStyle=null, tokenBank=[], deckFiles=[], customUploadOpen=false;
 let preferences={sync_art_across_projects:true,auto_download_pdf:true};
 const preferenceFields={sync_art_across_projects:"pref-sync-art",auto_download_pdf:"pref-auto-pdf"};
 function displayPreferences(saved){
@@ -113,7 +113,7 @@ async function refresh() {
   drawProjects();
 }
 async function openProject(id) {
-  current=await api("/api/projects/"+id); showTokens=current.kind==="custom_tokens"; missingOnly=false; $("card-filter").value=""; $("quality-filter").value="all";
+  customUploadOpen=false;current=await api("/api/projects/"+id); showTokens=current.kind==="custom_tokens"; missingOnly=false; $("card-filter").value=""; $("quality-filter").value="all";
   await drawDetail(); drawProjects();
 }
 async function drawDetail() {
@@ -122,7 +122,7 @@ async function drawDetail() {
   $("title").textContent=current.name; $("project-name").value=current.name;
   const custom=current.kind==="custom_tokens";
   $("stats").textContent=custom?current.tokens+" tokens personalizados":current.cards+" cartas · "+current.tokens+" fichas";
-  $("custom-panel").hidden=!custom;$("deck-art-toolbar").hidden=custom;$("deck-tab").hidden=custom;$("retry").hidden=custom;
+  $("deck-art-toolbar").hidden=custom;$("deck-tab").hidden=custom;$("retry").hidden=custom;
   $("metric-cards").textContent=current.cards;$("metric-tokens").textContent=current.tokens;
   $("metric-missing").textContent=current.entries.filter(c=>!c.excluded&&isMissing(c)).length;
   $("project-style").textContent=custom?"Fichas personalizadas · imágenes propias":"Estilo preferido: "+(activeStyle?styleLabel(activeStyle):"");
@@ -145,7 +145,9 @@ function drawCards() {
   $("missing-tab").classList.toggle("active",missingOnly);
   const custom=current.kind==="custom_tokens";
   $("manual").hidden=custom||!showTokens||missingOnly;
-  $("token-bank-toolbar").hidden=!multiuser||!showTokens||missingOnly;
+  $("token-bank-toolbar").hidden=!showTokens||missingOnly;
+  $("open-token-bank").hidden=!multiuser;
+  $("custom-panel").hidden=!showTokens||missingOnly||(!custom&&!customUploadOpen);
   $("quality-filter").options[2].disabled=custom;
   const active=current.entries.filter(c=>!c.excluded);
   const missing=active.filter(isMissing).length;
@@ -185,9 +187,10 @@ function drawCards() {
     const label=el("label","Copias");const input=el("input");input.type="number";input.min=c.token?"0":"1";input.max="999";input.value=c.excluded?0:c.quantity;
     input.onchange=()=>run(()=>changeCard(c.index,{quantity:Number(input.value)}),"Guardando cantidad…");
     label.append(input);box.append(label);
-    if(custom&&multiuser&&c.front&&!c.excluded){const share=el("button","Compartir en banco","secondary");share.onclick=()=>run(async()=>{if(!confirm("¿Compartir las imágenes de esta ficha con todos los usuarios de ProxyForge? No se comparte el proyecto ni su cantidad."))return;await api("/api/projects/"+current.id+"/share-token",{index:c.index,confirm:true});},"Compartiendo ficha…");box.append(share);}
-    const b=el("button",custom?"Cambiar anverso":c.requires_back?"Revisar caras oficiales":"Elegir arte","secondary");b.onclick=()=>run(()=>openArts(c.index,"front"),"Buscando artes…");box.append(b);
-    if(custom||c.requires_back||c.back_name){const back=el("button",custom?"Cambiar reverso":"Revisar reverso","secondary");back.onclick=()=>run(()=>openArts(c.index,"back"),"Buscando reverso…");box.append(back);}
+    const ownToken=custom||(c.token&&c.name.toLowerCase().startsWith("custom:")&&!c.requires_back);
+    if(ownToken&&multiuser&&c.front&&!c.excluded){const share=el("button","Compartir en banco","secondary");share.onclick=()=>run(async()=>{if(!confirm("¿Compartir las imágenes de esta ficha con todos los usuarios de ProxyForge? No se comparte el proyecto ni su cantidad."))return;await api("/api/projects/"+current.id+"/share-token",{index:c.index,confirm:true});},"Compartiendo ficha…");box.append(share);}
+    const b=el("button",ownToken?"Cambiar anverso":c.requires_back?"Revisar caras oficiales":"Elegir arte","secondary");b.onclick=()=>run(()=>openArts(c.index,"front"),"Buscando artes…");box.append(b);
+    if(ownToken||c.requires_back||c.back_name){const back=el("button",ownToken?"Cambiar reverso":"Revisar reverso","secondary");back.onclick=()=>run(()=>openArts(c.index,"back"),"Buscando reverso…");box.append(back);}
     if(!custom&&isMissing(c)){const edit=el("button","Editar nombre de búsqueda","secondary");edit.onclick=()=>run(()=>openArts(c.index,(!c.front||c.requires_back)?"front":"back",false),"Abriendo búsqueda…");box.append(edit);const manual=el("button","Subir imagen faltante");manual.onclick=()=>run(()=>openArts(c.index,c.front?"back":"front",false),"Abriendo carta…");box.append(manual);}
     $("cards").append(box);
   }
@@ -215,7 +218,7 @@ async function openArts(i,face="front",search=true){
   const custom=current.kind==="custom_tokens";
   const localToken=c.token&&(face==="front"?c.name:c.back_name||"").toLowerCase().startsWith("custom:");
   const locked=custom||localToken||(c.requires_back&&face==="back");
-  $("custom-edit-back").hidden=!(custom&&face==="back");
+  $("custom-edit-back").hidden=!((custom||(c.token&&c.name.toLowerCase().startsWith("custom:")&&!c.requires_back))&&face==="back");
   $("lookup-editor").hidden=locked;
   $("art-refresh").hidden=locked;
   $("art-best").hidden=locked;
@@ -387,12 +390,10 @@ $("confirm-import").onclick=async()=>{
   },"Importando colección",true);
   if(result){$("collection-result").textContent=result.imported.length+" proyectos importados · "+result.skipped.length+" ya existentes · "+result.missing+" referencias faltantes"+(result.errors.length?" · "+result.errors.length+" incidencias: "+result.errors.slice(0,3).join("; "):"");}
 };
-$("new-custom").onclick=()=>{$("new-custom-name").value="";$("new-custom-dialog").showModal();$("new-custom-name").focus();};
-$("close-custom").onclick=()=>$("new-custom-dialog").close();
-$("new-custom-form").onsubmit=e=>{e.preventDefault();run(async()=>{
-  const p=await api("/api/custom-project",{name:$("new-custom-name").value});
-  selected.add(p.id);invalidate();await refresh();await openProject(p.id);$("new-custom-dialog").close();
-},"Creando proyecto de tokens…");};
+$("show-custom-upload").onclick=()=>{
+  customUploadOpen=!customUploadOpen;$("custom-panel").hidden=!customUploadOpen;
+  if(customUploadOpen)$("custom-name").focus();
+};
 function previewCustom(input,id){
   const img=$(id);if(img.dataset.url)URL.revokeObjectURL(img.dataset.url);
   const f=input.files[0];img.hidden=!f;
@@ -406,15 +407,37 @@ $("custom-back-mode").onchange=backMode;
 $("custom-token-form").onsubmit=e=>{e.preventDefault();run(async()=>{
   const front=$("custom-front").files[0],mode=$("custom-back-mode").value,back=$("custom-back").files[0];
   if(!front||mode==="custom"&&!back)throw new Error("Selecciona las imágenes necesarias.");
+  if(multiuser&&current.kind!=="custom_tokens"&&!confirm("Las imágenes de esta ficha se añadirán al banco común. ¿Continuar?"))return;
   await update("/custom-tokens",{name:$("custom-name").value,quantity:Number($("custom-qty").value),back_mode:mode,front:await encodeFile(front),back:mode==="custom"?await encodeFile(back):null});
   $("custom-token-form").reset();backMode();previewCustom($("custom-front"),"custom-front-preview");previewCustom($("custom-back"),"custom-back-preview");
 },"Guardando token personalizado…");};
 $("custom-same-back").onclick=()=>run(async()=>{await changeCard(artIndex,{back_mode:"same"});$("art-dialog").close();},"Guardando reverso…");
 $("custom-common-back").onclick=()=>run(async()=>{await changeCard(artIndex,{back_mode:"common"});$("art-dialog").close();},"Guardando reverso…");
+function setDeckFiles(files){
+  deckFiles=Array.from(files).filter(f=>/\.txt$/i.test(f.name));
+  $("deck-file-list").textContent=deckFiles.map(f=>f.name).join(" · ");
+  if(deckFiles.length!==files.length)status("Selecciona archivos TXT.",true);
+}
+$("deck-files").onchange=()=>setDeckFiles($("deck-files").files);
+$("deck-drop").ondragover=e=>{e.preventDefault();$("deck-drop").classList.add("dragging");};
+$("deck-drop").ondragleave=()=>$("deck-drop").classList.remove("dragging");
+$("deck-drop").ondrop=e=>{e.preventDefault();$("deck-drop").classList.remove("dragging");setDeckFiles(e.dataTransfer.files);};
+async function readDeckFile(file){
+  if(file.size>2_000_000)throw new Error(file.name+": archivo demasiado grande.");
+  const bytes=new Uint8Array(await file.arrayBuffer());
+  let encoding="utf-8";
+  if(bytes[0]===255&&bytes[1]===254)encoding="utf-16le";
+  if(bytes[0]===254&&bytes[1]===255)encoding="utf-16be";
+  try{return new TextDecoder(encoding,{fatal:true}).decode(bytes);}
+  catch(e){if(encoding!=="utf-8")throw e;return new TextDecoder("windows-1252").decode(bytes);}
+}
 $("import").onclick=()=>run(async()=>{
   const urls=$("urls").value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean);
-  if(!urls.length&&!$("decktext").value.trim())throw new Error("Introduce un enlace o una lista de cartas.");
-  const r=await trackedRequest("/api/import",{urls,text:$("decktext").value,name:$("name").value,tokens:$("tokens").checked,respect_printing:$("import-art-mode").value==="printing"});
+  if(!urls.length&&!$("decktext").value.trim()&&!deckFiles.length)throw new Error("Introduce un enlace, una lista o un TXT.");
+  if(deckFiles.length>50)throw new Error("Máximo 50 archivos por importación.");
+  if(deckFiles.reduce((n,f)=>n+f.size,0)>10_000_000)throw new Error("Máximo 10 MB de listas por importación.");
+  const lists=await Promise.all(deckFiles.map(async f=>({name:f.name.replace(/\.txt$/i,""),text:await readDeckFile(f)})));
+  const r=await trackedRequest("/api/import",{urls,text:$("decktext").value,name:$("name").value||"mazo",lists,include_sideboard:$("include-sideboard").checked,tokens:$("tokens").checked,respect_printing:$("import-art-mode").value==="printing"});
   setOperationProgress("Actualizando biblioteca y vistas previas");
   for(const p of r.projects)selected.add(p.id);
   invalidate();await refresh();
@@ -422,7 +445,7 @@ $("import").onclick=()=>run(async()=>{
   $("import-report").textContent=r.projects.length?`Banco de imágenes: ${reused} referencias reutilizadas · ${missing} imágenes buscadas · ${pending?pending+" referencias pendientes de revisión":"Sin referencias faltantes"}.`:"";
   if(r.projects.length)await openProject(r.projects.at(-1).id);
   if(r.errors.length)throw new Error(r.errors.join("\n"));
-  $("urls").value="";$("decktext").value="";
+  $("urls").value="";$("decktext").value="";$("deck-files").value="";deckFiles=[];$("deck-file-list").textContent="";
 },"Importando mazos",true);
 $("generate").onclick=async()=>{
 const ready=await run(async()=>{

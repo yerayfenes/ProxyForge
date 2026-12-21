@@ -24,6 +24,7 @@ from .art_style import DEFAULT_STYLE, style_from_option, style_rank, validate_st
 from .image_bank import card_name, name_key, filename, write_png
 from .moxfield import import_deck_url
 from .parser import parse_deck_text
+from .deck_import import parse_import_text, canonical_deck_text
 from .projects import Project, ProjectStore, combine_projects
 from .strategies.local import LocalStrategy
 from .strategies.mtg import MTGStrategy, _parse_card_reference, _collector_key
@@ -741,25 +742,30 @@ class Soriano:
                     common_back=self.common_back_name(p.common_back), common_back_padding=padding.get(p.common_back), entries=entries,
                     token_list=self.token_list(p) if p.kind == "deck" else [])
 
-    def add(self, url="", text="", name="mazo", tokens=True, report=None, respect_printing=False, progress=None):
+    def add(self, url="", text="", name="mazo", tokens=True, report=None, respect_printing=False, progress=None, include_sideboard=False):
         notify = progress or (lambda *args: None)
         notify("Leyendo lista del mazo")
         if url.strip():
             name, text = import_deck_url(url)
-        cards = parse_deck_text(text)
+        cards, explicit_tokens = parse_import_text(text, include_sideboard=include_sideboard)
         if not cards or any(c.tcg not in (None, "mtg") or c.sheet for c in cards):
             raise ValueError("Introduce una lista de Magic válida.")
-        for card in cards:
+        for card in cards + explicit_tokens:
             for art in (card.art, card.back_art):
                 if art and art.startswith("file:") and art[5:] not in self.backs():
                     raise ValueError("Imagen local no válida.")
         cards = [c.model_copy(update={"foil": False, "back_foil": False}) for c in cards]
         count = len(cards)
+        text = canonical_deck_text(cards)
+        explicit_tokens = [c.model_copy(update={"foil": False, "back_foil": False}) for c in explicit_tokens]
         warnings = []
         if tokens:
             notify("Identificando fichas del mazo")
             extra, warnings = discover_tokens(cards)
-            cards.extend(extra)
+            explicit_keys = {name_key(c.name, True) for c in explicit_tokens}
+            explicit_keys.update(name_key(c.back_name, True) for c in explicit_tokens if c.back_name)
+            cards.extend(c for c in extra if name_key(c.name, True) not in explicit_keys)
+        cards.extend(explicit_tokens)
         pid = uuid4().hex
         resolved = self.resolve_batch(pid, [ResolvedCard(card=card) for card in cards], count, report=report,
                                       respect_printing=respect_printing, progress=progress)
@@ -818,11 +824,12 @@ class Soriano:
         return marker, target
 
     def add_custom_token(self, p, data):
-        if p.kind != "custom_tokens":
-            raise ValueError("Abre un proyecto de fichas personalizadas.")
         name = data.get("name", "")
         if not isinstance(name, str) or not name.strip() or len(name.strip()) > 200:
             raise ValueError("Introduce el nombre de la ficha.")
+        name = name.strip()
+        if p.kind != "custom_tokens" and not custom_token_name(name):
+            name = "custom: " + name
         qty = int(data.get("quantity", 1))
         if not 1 <= qty <= 999:
             raise ValueError("Cantidad no válida.")
@@ -839,11 +846,17 @@ class Soriano:
             back_art, back, back_name = art, front, name.strip()
         elif mode == "custom":
             back_art, back = self.custom_face(data["back"])
-            back_name = str(data.get("back_name") or "Reverso personalizado").strip()[:200]
+            back_name = str(data.get("back_name") or (name + " · reverso" if p.kind == "deck" else "Reverso personalizado")).strip()[:250]
         p.resolved.append(ResolvedCard(
             card=DeckCard(name=name.strip(), quantity=qty, art=art,
                           back_name=back_name, back_art=back_art),
             front_path=front, back_path=back))
+        if p.kind == "deck":
+            item = p.resolved[-1]
+            self.publish(item, True, manual=True)
+            if item.card.back_name:
+                self.publish(item, True, "back", manual=True)
+            self.save_selections()
         self.store.save(p)
         return p
 
@@ -864,7 +877,10 @@ class Soriano:
             name = data["name"]
             if not isinstance(name, str) or not name.strip() or len(name.strip()) > 200:
                 raise ValueError("Nombre no válido.")
-            card = card.model_copy(update={"name": name.strip()})
+            name = name.strip()
+            if p.kind == "deck" and not custom_token_name(name):
+                name = "custom: " + name
+            card = card.model_copy(update={"name": name})
         if "image" in data:
             face = data.get("face", "front")
             if face not in ("front", "back"):
@@ -878,7 +894,7 @@ class Soriano:
                     card = card.model_copy(update={"back_art": marker})
                     updates["back_path"] = path
             else:
-                card = card.model_copy(update={"back_art": marker, "back_name": "Reverso personalizado"})
+                card = card.model_copy(update={"back_art": marker, "back_name": card.name + " · reverso" if p.kind == "deck" else "Reverso personalizado"})
                 updates["back_path"] = path
         if "back_mode" in data:
             mode = data["back_mode"]
@@ -891,6 +907,11 @@ class Soriano:
             else:
                 raise ValueError("Para un reverso diferente, sube su imagen.")
         p.resolved[i] = item.model_copy(update={**updates, "card": card})
+        if p.kind == "deck":
+            self.publish(p.resolved[i], True, manual=True)
+            if card.back_name:
+                self.publish(p.resolved[i], True, "back", manual=True)
+            self.save_selections()
         self.store.save(p)
         return p
 
@@ -960,9 +981,10 @@ class Soriano:
         return p.resolved[i]
 
     def change_card(self, p, i, data):
-        if p.kind == "custom_tokens":
-            return self.change_custom_token(p, i, data)
         item = self.index(p, i)
+        if p.kind == "custom_tokens" or (i >= p.token_start and not item.card.requires_back
+                and custom_token_name(item.card.name) and not ("art" in data or "search_name" in data or "back_search_name" in data)):
+            return self.change_custom_token(p, i, data)
         card = item.card
         for field in ("search_name", "back_search_name"):
             if field not in data:
