@@ -18,7 +18,7 @@ UNDOWNLOADED_SECONDS = 24 * 3600
 DELIVERED_SECONDS = 15 * 60
 MAX_CARDS = 3600
 MAX_FILES = 400
-OWNER = re.compile(r"[a-z0-9-]{1,64}")
+OWNER = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
 JOB = re.compile(r"[a-f0-9]{32}")
 PART = re.compile(r"part-[0-9]{3}\.pdf")
 
@@ -131,6 +131,7 @@ class PrintSpool:
         self.root.mkdir(parents=True, exist_ok=True)
         self.lock = RLock()
         self.active = set()
+        self.readers = {}
         self.last_sweep = 0
 
     def _folder(self, owner, job):
@@ -148,6 +149,8 @@ class PrintSpool:
         files = []
         try:
             for i, batch in enumerate(batches, 1):
+                if shutil.disk_usage(folder).free < 2 * 1024**3:
+                    raise ValueError("Espacio insuficiente para generar PDFs temporales (reserva de 2 GiB).")
                 filename = f"part-{i:03d}.pdf"
                 def progress(stage, done=0, total=0):
                     notify(f"PDF {i}/{len(batches)} · {stage}", done, total)
@@ -183,19 +186,21 @@ class PrintSpool:
             path = folder / filename
             if key in self.active or not path.is_file():
                 raise ValueError("PDF no disponible. Genera el pedido de nuevo.")
-            self.active.add(key)
+            self.readers[key] = self.readers.get(key, 0) + 1
         try:
             yield path
             # Repeated successful transfers renew only the short retry window.
             (folder / (filename + ".sent")).touch()
         finally:
             with self.lock:
-                self.active.discard(key)
+                self.readers[key] -= 1
+                if not self.readers[key]:
+                    del self.readers[key]
 
     def delete(self, owner, job):
         folder = self._folder(owner, job)
         with self.lock:
-            if (owner, job) in self.active:
+            if (owner, job) in self.active or (owner, job) in self.readers:
                 raise ValueError("El pedido está en uso. Reintenta más tarde.")
             if folder.is_dir():
                 shutil.rmtree(folder)
@@ -212,7 +217,8 @@ class PrintSpool:
                     continue
                 for folder in owner.iterdir():
                     if (not JOB.fullmatch(folder.name) or not folder.is_dir()
-                            or folder.is_symlink() or (owner.name, folder.name) in self.active):
+                            or folder.is_symlink() or (owner.name, folder.name) in self.active
+                            or (owner.name, folder.name) in self.readers):
                         continue
                     try:
                         for path in folder.iterdir():
