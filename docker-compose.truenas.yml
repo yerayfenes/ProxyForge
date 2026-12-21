@@ -6,6 +6,9 @@ services:
     build:
       context: .
     restart: unless-stopped
+    # Updates are managed from the Git stack, not by registry polling.
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
     # Preserve the legacy default; set both IDs to a dedicated non-root host account.
     user: "${PROXYFORGE_UID:-0}:${PROXYFORGE_GID:-0}"
     security_opt:
