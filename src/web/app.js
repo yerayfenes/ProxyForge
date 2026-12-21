@@ -20,14 +20,23 @@ function el(tag, text, cls) {
   if (cls) node.className = cls;
   return node;
 }
+async function responseJSON(response) {
+  if(response.status===401){window.location.replace("/");throw new Error("Sesión caducada.");}
+  if(!(response.headers.get("content-type")||"").toLowerCase().includes("application/json")){
+    if(response.status===413)throw new Error("El proxy rechazó el tamaño de la subida (HTTP 413).");
+    if(response.status===524||response.status===504)throw new Error("El proxy agotó el tiempo de espera. La operación podría seguir ejecutándose; revisa tus proyectos antes de repetirla.");
+    if(response.redirected||response.status===403)throw new Error("Comprueba la sesión y el acceso al servidor.");
+    throw new Error("Respuesta inesperada del servidor (HTTP "+response.status+").");
+  }
+  const result=await response.json();
+  if(!response.ok)throw new Error(result.error||"Error de conexión (HTTP "+response.status+").");
+  return result;
+}
 async function api(path, body) {
   const response = await fetch(path, body === undefined ? {} : {
     method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)
   });
-  const result = await response.json();
-  if(response.status===401){window.location.replace("/");throw new Error("Sesión caducada.");}
-  if (!response.ok) throw new Error(result.error || "Error de conexión");
-  return result;
+  return responseJSON(response);
 }
 function status(text, error=false) {
   $("status").textContent = text; $("status").className = text ? "notice "+(error ? "notice-error" : "notice-info") : "";
@@ -60,25 +69,56 @@ $("operation-dialog").addEventListener("cancel",e=>e.preventDefault());
 window.addEventListener("beforeunload",e=>{if($("operation-dialog").open){e.preventDefault();e.returnValue="";}});
 async function trackedRequest(path,body,file=null){
   const operation=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,"0")).join("");
-  let active=true,timer;
-  const poll=async()=>{
-    if(!active)return;
+  const progressURL="/api/progress/"+operation;
+  const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+  let uploading=true,timer;
+  const uploadPoll=async()=>{
+    if(!uploading)return;
     try{
-      const response=await fetch("/api/progress/"+operation,{cache:"no-store"});
+      const response=await fetch(progressURL,{cache:"no-store"});
       if(response.ok){
         const p=await response.json();
-        if(active)setOperationProgress(p.stage,p.done,p.total);
+        if(uploading)setOperationProgress(p.stage,p.done,p.total);
       }
-    }catch(e){if(active)$("operation-count").textContent="Reconectando con el servidor…";}
-    finally{if(active)timer=setTimeout(poll,700);}
+    }catch(e){if(uploading)$("operation-count").textContent="Reconectando con el servidor…";}
+    finally{if(uploading)timer=setTimeout(uploadPoll,1500);}
   };
-  timer=setTimeout(poll,150);
-  try{if(!file)return await api(path,{...body,operation});
-    const response=await fetch(path,{method:"POST",headers:{"Content-Type":"application/zip","X-ProxyForge-Operation":operation},body:file});
-    const result=await response.json();if(response.status===401){window.location.replace("/");throw new Error("Sesión caducada.");}
-    if(!response.ok)throw new Error(result.error||"Error de importación");return result;
+  if(file)timer=setTimeout(uploadPoll,200);
+  let response,accepted;
+  try{
+    const headers={"Content-Type":file?"application/zip":"application/json","X-ProxyForge-Async":"1"};
+    if(file)headers["X-ProxyForge-Operation"]=operation;
+    response=await fetch(path,{method:"POST",headers,body:file||JSON.stringify({...body,operation})});
+    accepted=await responseJSON(response);
+  }finally{uploading=false;clearTimeout(timer);}
+  // Older direct API clients can still use the synchronous response.
+  if(response.status!==202)return accepted;
+  if(accepted.operation!==operation)throw new Error("Identificador de operación inesperado.");
+  let failures=0;
+  while(true){
+    let snapshot;
+    try{
+      const progress=await fetch(progressURL,{cache:"no-store"});
+      if(progress.status===401){window.location.replace("/");throw new Error("Sesión caducada.");}
+      if(progress.status===404)throw new Error("La operación ya no está disponible. Comprueba tus proyectos antes de repetirla.");
+      if(progress.status>=500||progress.status===429)throw new TypeError("Conexión temporalmente no disponible.");
+      snapshot=await responseJSON(progress);
+      failures=0;
+    }catch(e){
+      if(!(e instanceof TypeError))throw e;
+      if(++failures>=15)throw new Error("No se pudo recuperar el progreso. La operación podría seguir ejecutándose; comprueba tus proyectos antes de repetirla.");
+      $("operation-count").textContent="Reconectando con el servidor…";
+      await delay(2000);
+      continue;
+    }
+    setOperationProgress(snapshot.stage,snapshot.done,snapshot.total);
+    if(snapshot.finished){
+      if(snapshot.error)throw new Error(snapshot.error);
+      if(!snapshot.result)throw new Error("La operación terminó sin resultado. Comprueba tus proyectos.");
+      return snapshot.result;
+    }
+    await delay(1500);
   }
-  finally{active=false;clearTimeout(timer);}
 }
 function invalidate() { $("download").hidden = true; $("download").removeAttribute("href"); }
 function drawProjects() {

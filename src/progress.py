@@ -1,4 +1,4 @@
-"""Small, owner-scoped progress snapshots for synchronous HTTP operations."""
+"""Owner-scoped progress snapshots and bounded-lifetime job results."""
 from threading import RLock
 import re
 import time
@@ -17,7 +17,7 @@ class ProgressRegistry:
         key = (owner, identifier)
         with self.lock:
             now = time.monotonic()
-            self.jobs = {k: v for k, v in self.jobs.items() if not v["finished"] or now-v["updated"] < 600}
+            self.jobs = {k: v for k, v in self.jobs.items() if not v["finished"] or now-v["updated"] < (3600 if v.get("background") else 600)}
             if key in self.jobs or len(self.jobs) >= 128:
                 raise ValueError("Operación duplicada o demasiadas operaciones.")
             self.jobs[key] = {"label": label, "stage": "En cola", "done": 0, "total": 0,
@@ -33,6 +33,14 @@ class ProgressRegistry:
             if value is None:
                 return None
             return {k: v for k, v in value.items() if k != "updated"}
+
+    def complete(self, owner, identifier, *, result=None, error=None):
+        """Publish the result and completion together so polling cannot race."""
+        with self.lock:
+            value = self.jobs.get((owner, identifier))
+            if value:
+                value.update(finished=True, background=True, result=result,
+                             error=error, updated=time.monotonic())
 
     def finish(self, owner, identifier):
         with self.lock:

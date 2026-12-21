@@ -103,3 +103,33 @@ def test_bulk_paths_on_nas(tmp_path, monkeypatch):
     assert app.transfer_dir.is_relative_to(bulk)
     assert app.store.folder.is_relative_to(tmp_path / "local")
     assert not list((tmp_path / "local").rglob("*.pdf"))
+
+
+def test_portable_downloads_pinned_faces_in_parallel_without_substitution(tmp_path, monkeypatch):
+    source = library(tmp_path / "source")
+    destination = library(tmp_path / "destination")
+    destination.workers = 4
+    project = Project(name="Batch", token_start=3, common_back=source.default,
+        resolved=[ResolvedCard(card=DeckCard(name=name, quantity=quantity, art=art),
+                               front_path=CARD_PNG)
+                  for name, quantity, art in (("Bolt", 2, "mpc:bolt"),
+                      ("Island", 3, "mpc:island"), ("Forest", 1, "mpc:missing"))])
+    project.resolved = [source._share_item(item, False) for item in project.resolved]
+    source.store.save(project)
+    package = tmp_path / "batch.zip"
+    export_collection(source, package)
+    batches = []
+    original = destination.exporter.resolve_images
+    def capture(pid, cards, **kwargs):
+        batches.append((len(cards), kwargs.get("workers")))
+        return original(pid, cards, **kwargs)
+    monkeypatch.setattr(destination.exporter, "resolve_images", capture)
+    monkeypatch.setattr(destination.strategy, "has_exact_art", lambda art: art != "mpc:missing", raising=False)
+    report = import_collection(destination, package)
+    copied = destination.get(project.id)
+    assert batches == [(2, 4)]
+    assert [item.card.art for item in copied.resolved] == ["mpc:bolt", "mpc:island", "mpc:missing"]
+    assert [item.card.quantity for item in copied.resolved] == [2, 3, 1]
+    assert all(item.front_path and item.front_path.is_file() for item in copied.resolved[:2])
+    assert copied.resolved[2].front_path is None
+    assert report["missing"] == 1

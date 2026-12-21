@@ -158,6 +158,29 @@ If the environment cannot build a Git stack, build and deploy from a checkout
 on the Docker host using Docker Compose and the same environment variables.
 Do not start a second server against the same data.
 
+### Remote access through HTTP proxies
+
+The web UI submits deck imports, portable ZIP imports and PDF generation as
+owner-scoped asynchronous jobs. Once the request body has been received, the
+server returns HTTP 202 and the browser polls progress and the final result.
+Jobs survive a dropped browser connection while the process remains running;
+they do not survive a container restart. Results are kept in process memory
+for a limited time. Up to four background jobs/uploads are admitted at once;
+mutations remain serialized across accounts. Keep one server replica and
+avoid redeploying while an import or print job is active.
+
+Portable recovery batches up to 64 entries at a time, checking the shared bank
+and exact-art availability before downloading in parallel with
+`PROXYFORGE_WORKERS`. It does not select a different artwork if a pinned
+version is unavailable. Shared-bank and project metadata writes stay serial.
+
+A reverse proxy can still impose request body limits or upload timeouts before
+the asynchronous job is accepted. For example, a ZIP larger than the proxy's
+request limit needs a separate private/direct HTTPS path or another supported
+transfer mechanism; this change does not add chunked uploads. Keep the NAS
+transfer directory mounted and writable. Large ZIP export/downloads may
+also still be subject to proxy limits.
+
 ## 4. Verify before retiring Windows
 
 In the running web container's Portainer console:

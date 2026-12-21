@@ -4,7 +4,8 @@ import io
 import zipfile
 import json
 from http.server import ThreadingHTTPServer
-from threading import Thread
+from threading import Thread, Event
+import time
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 
@@ -237,6 +238,99 @@ def test_http_authentication_and_cross_account_access(tmp_path):
             request("/api/projects",cookie=cb)
         assert error.value.code==401
     finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+
+
+def test_background_jobs_return_before_work_and_are_owner_scoped(tmp_path, monkeypatch):
+    lib = library(tmp_path)
+    alice, bob = lib.get("alice"), lib.get("bob")
+    p = alice.add(text="1 Bolt", tokens=False)
+    started, release = Event(), Event()
+    original_order = alice.order
+    def slow_order(ids, progress=None):
+        started.set()
+        if not release.wait(10):
+            raise RuntimeError("Test did not release background job")
+        return original_order(ids, progress=progress)
+    monkeypatch.setattr(alice, "order", slow_order)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler_for(lib, secure_cookie=False))
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+
+    def request(path, data=None, cookie=None, headers=None):
+        h = dict(headers or {})
+        if cookie:
+            h["Cookie"] = cookie
+        if isinstance(data, dict):
+            h["Content-Type"] = "application/json"
+            data = json.dumps(data).encode()
+        with urlopen(Request(base + path, data=data, headers=h), timeout=5) as response:
+            return response.status, response.read(), response.headers
+
+    def login(name):
+        _, _, headers = request("/api/login", {"username": name, "password": "long password " + name})
+        return headers["Set-Cookie"].split(";")[0]
+
+    def wait_result(identifier, cookie):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            _, data, _ = request("/api/progress/" + identifier, cookie=cookie)
+            snapshot = json.loads(data)
+            if snapshot["finished"]:
+                return snapshot
+            time.sleep(.05)
+        pytest.fail("Background job did not finish")
+
+    try:
+        ca, cb = login("alice"), login("bob")
+        identifier = "a" * 32
+        headers = {"X-ProxyForge-Async": "1"}
+        status, data, _ = request("/api/order", {"ids": [p.id], "operation": identifier}, ca, headers)
+        assert status == 202 and json.loads(data) == {"operation": identifier}
+        assert started.wait(2)
+        assert not json.loads(request("/api/progress/" + identifier, cookie=ca)[1])["finished"]
+        with pytest.raises(HTTPError) as error:
+            request("/api/progress/" + identifier, cookie=cb)
+        assert error.value.code == 404
+        with pytest.raises(HTTPError) as error:
+            request("/api/order", {"ids": [p.id], "operation": identifier}, ca, headers)
+        assert error.value.code == 400
+        release.set()
+        finished = wait_result(identifier, ca)
+        assert finished["error"] is None
+        assert request(finished["result"]["url"], cookie=ca)[1].startswith(b"%PDF")
+        with pytest.raises(HTTPError) as error:
+            request(finished["result"]["url"], cookie=cb)
+        assert error.value.code in (400, 403, 404)
+
+        identifier = "b" * 32
+        status, _, _ = request("/api/import", {"text": "1 Bolt", "tokens": False, "operation": identifier}, cb, headers)
+        assert status == 202
+        finished = wait_result(identifier, cb)
+        assert finished["error"] is None and len(finished["result"]["projects"]) == 1
+
+        package = request("/api/collection/export", cookie=ca)[1]
+        identifier = "c" * 32
+        status, _, _ = request("/api/collection/import", package, cb,
+            {"Content-Type": "application/zip", "X-ProxyForge-Operation": identifier, **headers})
+        assert status == 202
+        finished = wait_result(identifier, cb)
+        assert finished["error"] is None
+        assert [x["id"] for x in finished["result"]["imported"]] == [p.id]
+        assert not list(bob.transfer_dir.iterdir())
+
+        identifier = "d" * 32
+        status, _, _ = request("/api/collection/import", b"invalid ZIP", cb,
+            {"Content-Type": "application/zip", "X-ProxyForge-Operation": identifier, **headers})
+        assert status == 202
+        finished = wait_result(identifier, cb)
+        assert finished["error"] and finished["result"] is None
+        assert not list(bob.transfer_dir.iterdir())
+    finally:
+        release.set()
         server.shutdown()
         thread.join(timeout=5)
         server.server_close()

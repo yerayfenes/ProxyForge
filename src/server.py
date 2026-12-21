@@ -7,7 +7,7 @@ import logging
 import mimetypes
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import RLock, BoundedSemaphore
+from threading import RLock, BoundedSemaphore, Thread
 from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -24,12 +24,82 @@ MAX_BODY = 40 * 1024 * 1024
 log = logging.getLogger(__name__)
 
 
+def run_deck_import(user_app, data, notify, operation):
+    results, errors = [], []
+    urls = list(dict.fromkeys(data.get("urls", [])))
+    lists = data.get("lists", [])
+    if not isinstance(lists, list) or len(lists) > 50 or any(not isinstance(row, dict) or not isinstance(row.get("text"), str) or not isinstance(row.get("name"), str) for row in lists):
+        raise ValueError("Archivos de listas no válidos (máximo 50).")
+    if data.get("text", "").strip():
+        lists = [{"text": data["text"], "name": data.get("name", "mazo")}] + lists
+    total = len(urls) + len(lists)
+    respect = data.get("respect_printing") is True
+    def deck_progress(number):
+        return lambda stage, done=0, count=0: notify(f"Mazo {number}/{total} · {stage}", done, count)
+    for number, url in enumerate(urls, 1):
+        try:
+            report = {}
+            project = user_app.add(url=url, tokens=data.get("tokens", True), report=report,
+                respect_printing=respect, progress=deck_progress(number) if operation else None)
+            results.append(dict(user_app.summary(project), **report,
+                                missing_entries=len(user_app.missing_indexes(project))))
+        except Exception as exc:
+            errors.append(f"{url}: {exc}")
+    for number, row in enumerate(lists, len(urls)+1):
+        try:
+            report = {}
+            project = user_app.add(text=row["text"], name=row["name"][:200],
+                              tokens=data.get("tokens", True), report=report, respect_printing=respect,
+                              include_sideboard=data.get("include_sideboard") is True,
+                              progress=deck_progress(number) if operation else None)
+            results.append(dict(user_app.summary(project), **report,
+                                missing_entries=len(user_app.missing_indexes(project))))
+        except Exception as exc:
+            errors.append(f"{row['name']}: {exc}")
+    notify("Importación finalizada", len(results)+len(errors), total)
+    return {"projects": results, "errors": errors}
+
+
+def run_heavy(user_app, parts, data, notify, operation):
+    if parts == ["api", "import"]:
+        return run_deck_import(user_app, data, notify, operation)
+    path = user_app.order(data["ids"], progress=notify) if operation else user_app.order(data["ids"])
+    notify("PDF listo para descargar", 1, 1)
+    return {"url": "/api/pdf/" + path.parent.name}
+
+
 def handler_for(app, secure_cookie=True):
     multi = isinstance(app, UserLibrary)
     # Concurrent UI image reads; serialize stateful operations and mutations.
     state_lock = RLock()
     operations = ProgressRegistry()
     preview_slots = BoundedSemaphore(min(8, app.workers))
+    # Bound queued work and staged uploads. Keep the existing single mutation
+    # lock, so concurrent jobs cannot corrupt the shared JSON/image bank.
+    job_slots = BoundedSemaphore(4)
+
+    def launch_job(owner, identifier, user_app, work, cleanup=None):
+        def run():
+            result, error = None, None
+            try:
+                with state_lock, (user_app.request_lock if multi else nullcontext()):
+                    result = work()
+            except (ValueError, OSError, KeyError, TypeError) as exc:
+                error = str(exc)
+            except Exception:
+                log.exception("Background operation failed")
+                error = "Error interno. Consulta la terminal."
+            finally:
+                try:
+                    if cleanup:
+                        cleanup()
+                except Exception:
+                    log.exception("Background operation cleanup failed")
+                finally:
+                    operations.complete(owner, identifier, result=result, error=error)
+                    job_slots.release()
+        Thread(target=run, daemon=True, name="proxyforge-job").start()
+
     class Handler(BaseHTTPRequestHandler):
         def session_token(self):
             return app.accounts.cookie_token(self.headers.get("Cookie")) if multi else None
@@ -173,8 +243,21 @@ def handler_for(app, secure_cookie=True):
             else:
                 self._post()
 
+        def _receive_zip(self, path, size, notify):
+            remaining = size
+            with path.open("wb") as target:
+                while remaining:
+                    chunk = self.rfile.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        raise ValueError("Transferencia incompleta.")
+                    target.write(chunk)
+                    remaining -= len(chunk)
+                    notify("Recibiendo colección", size-remaining, size)
+
         def _import_collection(self):
             operation = None
+            staged = None
+            reserved = False
             try:
                 origin = self.headers.get("Origin")
                 if origin and urlsplit(origin).netloc != self.headers.get("Host"):
@@ -190,23 +273,34 @@ def handler_for(app, secure_cookie=True):
                 if not 0 < size <= MAX_UPLOAD:
                     raise ValueError("Paquete vacío o superior a 2 GiB.")
                 identifier = self.headers.get("X-ProxyForge-Operation")
+                background = self.headers.get("X-ProxyForge-Async") == "1"
+                if background and not identifier:
+                    raise ValueError("Identificador de operación requerido.")
                 notify = operations.begin(self.username, identifier, "Importando colección")
                 operation = identifier
+                settings = parse_qs(urlsplit(self.path).query).get("settings", ["1"])[0] == "1"
+                if background:
+                    if not job_slots.acquire(blocking=False):
+                        self.json({"error": "Demasiadas operaciones en curso. Inténtalo más tarde."}, 429)
+                        return
+                    reserved = True
+                    user_app = self.app
+                    staged = TemporaryDirectory(dir=user_app.transfer_dir)
+                    path = Path(staged.name) / "upload.zip"
+                    self._receive_zip(path, size, notify)
+                    notify("En cola")
+                    launch_job(self.username, identifier, user_app,
+                               lambda: import_collection(user_app, path, restore_settings=settings, progress=notify),
+                               cleanup=staged.cleanup)
+                    # Ownership of staging and the slot now belongs to the job.
+                    staged, reserved, operation = None, False, None
+                    self.json({"operation": identifier}, 202)
+                    return
                 with state_lock, self.app.request_lock:
                     with TemporaryDirectory(dir=self.app.transfer_dir) as directory:
                         path = Path(directory) / "upload.zip"
-                        remaining = size
-                        with path.open("wb") as target:
-                            while remaining:
-                                chunk = self.rfile.read(min(1024 * 1024, remaining))
-                                if not chunk:
-                                    raise ValueError("Transferencia incompleta.")
-                                target.write(chunk)
-                                remaining -= len(chunk)
-                                notify("Recibiendo colección", size-remaining, size)
-                        report = import_collection(self.app, path,
-                            restore_settings=parse_qs(urlsplit(self.path).query).get("settings", ["1"])[0] == "1",
-                            progress=notify)
+                        self._receive_zip(path, size, notify)
+                        report = import_collection(self.app, path, restore_settings=settings, progress=notify)
                         self.json(report)
             except (ValueError, OSError, KeyError, TypeError) as exc:
                 self.json({"error": str(exc)}, 400)
@@ -214,8 +308,14 @@ def handler_for(app, secure_cookie=True):
                 log.exception("Collection import failed")
                 self.json({"error": "Error importando la colección. Consulta la terminal."}, 500)
             finally:
-                if operation:
-                    operations.finish(self.username, operation)
+                try:
+                    if staged is not None:
+                        staged.cleanup()
+                finally:
+                    if reserved:
+                        job_slots.release()
+                    if operation:
+                        operations.finish(self.username, operation)
 
 
         def _post(self):
@@ -251,8 +351,25 @@ def handler_for(app, secure_cookie=True):
                     return
                 if parts in (["api", "import"], ["api", "order"]):
                     identifier = data.get("operation")
+                    background = self.headers.get("X-ProxyForge-Async") == "1"
+                    if background and not identifier:
+                        raise ValueError("Identificador de operación requerido.")
                     notify = operations.begin(self.username, identifier, "Importando mazos" if parts[-1] == "import" else "Generando PDF")
                     operation = identifier
+                    if background:
+                        if not job_slots.acquire(blocking=False):
+                            self.json({"error": "Demasiadas operaciones en curso. Inténtalo más tarde."}, 429)
+                            return
+                        user_app = self.app
+                        try:
+                            launch_job(self.username, identifier, user_app,
+                                       lambda: run_heavy(user_app, parts, data, notify, identifier))
+                        except BaseException:
+                            job_slots.release()
+                            raise
+                        operation = None
+                        self.json({"operation": identifier}, 202)
+                        return
                 # Serialize heavy mutations globally to bound RAM/API usage; other
                 # users can still browse their own projects and download PDFs.
                 with state_lock, (self.app.request_lock if multi else nullcontext()):
@@ -261,39 +378,7 @@ def handler_for(app, secure_cookie=True):
                     elif parts == ["api", "art-style"]:
                         self.json(self.app.set_style_preference(data))
                     elif parts == ["api", "import"]:
-                        results, errors = [], []
-                        urls = list(dict.fromkeys(data.get("urls", [])))
-                        lists = data.get("lists", [])
-                        if not isinstance(lists, list) or len(lists) > 50 or any(not isinstance(row, dict) or not isinstance(row.get("text"), str) or not isinstance(row.get("name"), str) for row in lists):
-                            raise ValueError("Archivos de listas no válidos (máximo 50).")
-                        if data.get("text", "").strip():
-                            lists = [{"text": data["text"], "name": data.get("name", "mazo")}] + lists
-                        total = len(urls) + len(lists)
-                        respect = data.get("respect_printing") is True
-                        def deck_progress(number):
-                            return lambda stage, done=0, count=0: notify(f"Mazo {number}/{total} · {stage}", done, count)
-                        for number, url in enumerate(urls, 1):
-                            try:
-                                report = {}
-                                project = self.app.add(url=url, tokens=data.get("tokens", True), report=report,
-                                    respect_printing=respect, progress=deck_progress(number) if operation else None)
-                                results.append(dict(self.app.summary(project), **report,
-                                                    missing_entries=len(self.app.missing_indexes(project))))
-                            except Exception as exc:
-                                errors.append(f"{url}: {exc}")
-                        for number, row in enumerate(lists, len(urls)+1):
-                            try:
-                                report = {}
-                                project = self.app.add(text=row["text"], name=row["name"][:200],
-                                                  tokens=data.get("tokens", True), report=report, respect_printing=respect,
-                                                  include_sideboard=data.get("include_sideboard") is True,
-                                                  progress=deck_progress(number) if operation else None)
-                                results.append(dict(self.app.summary(project), **report,
-                                                    missing_entries=len(self.app.missing_indexes(project))))
-                            except Exception as exc:
-                                errors.append(f"{row['name']}: {exc}")
-                        notify("Importación finalizada", len(results)+len(errors), total)
-                        self.json({"projects": results, "errors": errors})
+                        self.json(run_heavy(self.app, parts, data, notify, operation))
                     elif multi and parts == ["api", "custom-token-bank", "share"]:
                         if data.get("confirm") is not True:
                             raise ValueError("Confirma que quieres compartir la ficha.")
@@ -301,9 +386,7 @@ def handler_for(app, secure_cookie=True):
                     elif parts == ["api", "custom-project"]:
                         raise ValueError("Añade las fichas personalizadas directamente desde un mazo.")
                     elif parts == ["api", "order"]:
-                        path = self.app.order(data["ids"], progress=notify) if operation else self.app.order(data["ids"])
-                        notify("PDF listo para descargar", 1, 1)
-                        self.json({"url": "/api/pdf/" + path.parent.name})
+                        self.json(run_heavy(self.app, parts, data, notify, operation))
                     elif len(parts) >= 3 and parts[:2] == ["api", "projects"]:
                         p = self.app.get(parts[2])
                         if len(parts) == 3:
