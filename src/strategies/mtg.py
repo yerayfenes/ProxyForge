@@ -421,11 +421,43 @@ class MTGStrategy(TCGStrategy):
             art = None
         art = _effective_art(card.name, _scryfall_art(art))
         data = self._resolve_card(card.name, art)
-        if data is None:
-            return None
         clean_name, expected_set, expected_number = _printing_target(card.name, art)
-        if not _names_match(data, clean_name):
-            return None
+
+        def physical(value):
+            return (value is not None and _names_match(value, clean_name)
+                    and not value.get("digital")
+                    and ("games" not in value or "paper" in value["games"]))
+
+        def exact(value):
+            return (physical(value)
+                    and (not expected_set or str(value.get("set", "")).lower() == expected_set.lower())
+                    and (not expected_number or _collector_key(str(value.get("collector_number", "")))
+                         == _collector_key(expected_number)))
+
+        # A digital-only or unavailable printing is not a usable print
+        # identity. Resolve the same card by name, never a fuzzy different
+        # card. Keep an explicitly selected MPC/local image, not a bad set pin.
+        if not exact(data):
+            if not expected_set and not expected_number:
+                return None
+            fallback = self._resolve_card(clean_name, None)
+            if not physical(fallback) or not _official_readable(fallback):
+                safe_name = clean_name.replace('"', '')
+                fallback = next((value for value in self._search_all_prints(
+                    f'!"{safe_name}" game:paper lang:en')
+                    if physical(value) and _official_readable(value)), None)
+            if fallback is None or not physical(fallback):
+                return None
+            # A previously verified double-faced card still cannot be
+            # downgraded; both faces will be pinned below when applicable.
+            logger.info("Ignoring unavailable/non-paper printing for '%s'; using '%s'",
+                        card.name, clean_name)
+            data = fallback
+            self._card_cache[(_normalize(clean_name), None)] = data
+            keep_art = _mpc_identifier(card.art) is not None or (card.art or "").startswith("file:")
+            card = card.model_copy(update={"name": clean_name,
+                                           "art": card.art if keep_art else None})
+            expected_set = expected_number = None
         faces = data.get("card_faces") or []
         physical_double = data.get("layout") in (
             "transform", "modal_dfc", "double_faced_token", "reversible_card"
@@ -1530,7 +1562,7 @@ class MTGStrategy(TCGStrategy):
 _SET_ANNOTATION = re.compile(
     r"\s*(?:\*+\s*[A-Za-z0-9]{0,3}\s*\*+\s*)?"                  # premium marker, e.g. *F*
     r"(?:[\(\[]\s*(?P<set>[A-Za-z0-9]{1,8})\s*[\)\]]\s*)?"     # set code: (2x2) or [MH2]
-    r"(?:#?\s*(?P<collector>(?:\d{1,4}[A-Za-z\u2605]{0,2}|\u2605))\s*)?"  # collector number, e.g. 253s or 181a
+    r"(?:#?\s*(?P<collector>(?:(?(set)\d{1,12}|\d{1,4})[A-Za-z\u2605]{0,2}|\u2605))\s*)?"  # collector number, e.g. 253s or 181a
     r"(?:\*+\s*[A-Za-z0-9]{0,3}\s*\*+\s*)?"                    # premium marker, e.g. *F*
     r"$"
 )
