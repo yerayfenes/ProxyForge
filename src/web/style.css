@@ -190,3 +190,13 @@ aside {position:static;max-height:none;overflow:visible}
 @media(min-width:1000px){aside {display:grid;grid-template-columns:minmax(0,1fr)}}
 @media(max-width:1050px){.project-overview{grid-template-columns:1fr}}
 @media(max-width:850px){main{grid-template-columns:1fr}.header-tools{justify-content:flex-start}.project-overview{padding:14px}.project-back{max-width:none}header{flex-wrap:wrap}}
+
+.workspace-controls {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-bottom:18px}
+.workspace-controls section {min-width:0;padding:16px;background:var(--panel)}
+.workspace-controls .section-heading {margin-bottom:8px}
+.workspace-controls .style-facts {margin-bottom:8px}
+.workspace-controls .style-section button {margin:3px 4px 3px 0}
+.workspace-controls .preferences-section small {display:block}
+.workspace-controls .preferences-section button {justify-self:start}
+@media(min-width:851px){aside{position:sticky;top:16px;max-height:calc(100dvh - 32px);overflow-y:auto;scrollbar-width:thin}}
+@media(max-width:1050px){.workspace-controls{grid-template-columns:1fr}}

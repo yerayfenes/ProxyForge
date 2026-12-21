@@ -250,7 +250,7 @@ The existing **Importar mazos** controls determine preferred style versus origin
 
 ### Project workspace and reusable custom tokens
 
-**Mi estilo** and **Preferencias** are visible sections with header shortcuts. The project overview shows counts, the active common back, a full-size preview, and a shortcut to change the back. Token discovery warnings are not displayed during normal project browsing; missing images still appear under Faltantes.
+**Mi estilo** and **Preferencias** are visible at the top of the main workspace with header shortcuts. The project overview shows counts, the active common back, a full-size preview, and a shortcut to change the back. Token discovery warnings are not displayed during normal project browsing; missing images still appear under Faltantes.
 
 In multi-user mode, open **Fichas → Abrir banco de fichas** in any deck or custom-token project. Existing and newly uploaded custom-token project images are registered in a private reusable bank, including both faces where present. You can explicitly share a token with all authenticated accounts; the token image/name are shared, not the originating project's name, quantities, or private common back. Adding a private token to an ordinary deck requires confirmation because ordinary deck token artwork is shared. The destination project's common back is used for common-back tokens. Files remain content-addressed in the shared image directory, while the private and public indexes are in the corresponding output directories. Local legacy mode retains its original upload flow.
 

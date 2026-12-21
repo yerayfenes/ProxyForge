@@ -211,6 +211,11 @@ def test_http_authentication_and_cross_account_access(tmp_path):
                 request(path,data,cb)
             assert error.value.code in (400,403,404)
         assert alice.get(a.id).card_count()==1
+        assert request("/api/projects/"+a.id+"/common-back",cookie=ca)[0].startswith(b"\xff\xd8")
+        with pytest.raises(HTTPError) as error:
+            request("/api/projects/"+a.id+"/common-back",cookie=cb)
+        assert error.value.code in (400,403,404)
+        assert json.loads(request("/api/custom-token-bank",cookie=cb)[0]) == []
         assert request("/api/pdf/"+private_pdf.parent.name,cookie=ca)[0].startswith(b"%PDF")
         options=json.loads(request("/api/projects/"+b.id+"/shared-arts/0",cookie=cb)[0])
         assert options and request(options[0]["image_url"],cookie=cb)[0].startswith(b"\xff\xd8")
