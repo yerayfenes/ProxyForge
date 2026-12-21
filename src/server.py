@@ -17,6 +17,7 @@ from .soriano import Soriano
 from .multiuser import UserLibrary
 from .accounts import SESSION_SECONDS
 from .progress import ProgressRegistry
+from .print_jobs import PrintShares, PrintSpool
 from .portable import export_collection, import_collection, MAX_UPLOAD
 
 STATIC = Path(__file__).parent / "web"
@@ -77,6 +78,24 @@ def handler_for(app, secure_cookie=True):
     # Bound queued work and staged uploads. Keep the existing single mutation
     # lock, so concurrent jobs cannot corrupt the shared JSON/image bank.
     job_slots = BoundedSemaphore(4)
+    shares = PrintShares(app) if multi else None
+    spool_root = (app.bulk_dir or app.root / "output") if multi else app.bulk_dir
+    spool = PrintSpool(spool_root / "print-spool")
+
+    def run_operation(owner, user_app, parts, data, notify, operation):
+        if parts == ["api", "order"] and data.get("temporary") is True:
+            ids = data.get("ids", [])
+            if not isinstance(ids, list) or len(ids) > 100 or any(not isinstance(pid, str) for pid in ids):
+                raise ValueError("Selección de proyectos no válida.")
+            projects = [user_app.get(pid) for pid in dict.fromkeys(ids)]
+            refs = data.get("shared", [])
+            if refs:
+                if not shares:
+                    raise ValueError("Compartir pedidos requiere varias cuentas.")
+                projects.extend(shares.projects(owner, refs))
+            return spool.generate(owner, user_app, projects, data.get("sheets_per_pdf", 0), notify)
+        return run_heavy(user_app, parts, data, notify, operation)
+
 
     def launch_job(owner, identifier, user_app, work, cleanup=None):
         def run():
@@ -101,6 +120,13 @@ def handler_for(app, secure_cookie=True):
         Thread(target=run, daemon=True, name="proxyforge-job").start()
 
     class Handler(BaseHTTPRequestHandler):
+        @staticmethod
+        def sweep_prints():
+            try:
+                spool.sweep()
+            except OSError:
+                log.exception("Temporary print spool sweep failed")
+
         def session_token(self):
             return app.accounts.cookie_token(self.headers.get("Cookie")) if multi else None
 
@@ -176,7 +202,7 @@ def handler_for(app, secure_cookie=True):
                 self.json(value or {"error": "Operación no encontrada."}, 200 if value else 404)
                 return
             if ((len(parts) == 6 and parts[:2] == ["api", "projects"] and parts[3] == "image")
-                    or parts[:2] in (["api", "shared-art"], ["api", "pdf"])):
+                    or parts[:2] in (["api", "shared-art"], ["api", "pdf"], ["api", "print-files"])):
                 with preview_slots:
                     self._get()
             else:
@@ -190,6 +216,11 @@ def handler_for(app, secure_cookie=True):
                 query = parse_qs(url.query)
                 if parts == ["api", "me"]:
                     self.json({"username": self.username, "multiuser": multi})
+                elif multi and parts == ["api", "print-shares"]:
+                    self.json(shares.list(self.username))
+                elif len(parts) == 4 and parts[:2] == ["api", "print-files"]:
+                    with spool.download(self.username, parts[2], parts[3]) as path:
+                        self.file(path, download=f"pedido_{parts[2][:8]}_{parts[3][5:]}")
                 elif multi and len(parts) == 3 and parts[:2] == ["api", "shared-art"]:
                     record = app.bank.get(parts[2])
                     self.preview(Path(record["path"]), trimmed=True)
@@ -360,10 +391,10 @@ def handler_for(app, secure_cookie=True):
                         if not job_slots.acquire(blocking=False):
                             self.json({"error": "Demasiadas operaciones en curso. Inténtalo más tarde."}, 429)
                             return
-                        user_app = self.app
+                        user_app, owner = self.app, self.username
                         try:
-                            launch_job(self.username, identifier, user_app,
-                                       lambda: run_heavy(user_app, parts, data, notify, identifier))
+                            launch_job(owner, identifier, user_app,
+                                       lambda: run_operation(owner, user_app, parts, data, notify, identifier))
                         except BaseException:
                             job_slots.release()
                             raise
@@ -373,12 +404,16 @@ def handler_for(app, secure_cookie=True):
                 # Serialize heavy mutations globally to bound RAM/API usage; other
                 # users can still browse their own projects and download PDFs.
                 with state_lock, (self.app.request_lock if multi else nullcontext()):
-                    if parts == ["api", "preferences"]:
+                    if parts == ["api", "print-shares"] and multi:
+                        self.json(shares.change(self.username, self.app, data))
+                    elif parts == ["api", "print-files", "delete"]:
+                        self.json(spool.delete(self.username, data["job"]))
+                    elif parts == ["api", "preferences"]:
                         self.json(self.app.set_preferences(data))
                     elif parts == ["api", "art-style"]:
                         self.json(self.app.set_style_preference(data))
                     elif parts == ["api", "import"]:
-                        self.json(run_heavy(self.app, parts, data, notify, operation))
+                        self.json(run_operation(self.username, self.app, parts, data, notify, operation))
                     elif multi and parts == ["api", "custom-token-bank", "share"]:
                         if data.get("confirm") is not True:
                             raise ValueError("Confirma que quieres compartir la ficha.")
@@ -386,7 +421,7 @@ def handler_for(app, secure_cookie=True):
                     elif parts == ["api", "custom-project"]:
                         raise ValueError("Añade las fichas personalizadas directamente desde un mazo.")
                     elif parts == ["api", "order"]:
-                        self.json(run_heavy(self.app, parts, data, notify, operation))
+                        self.json(run_operation(self.username, self.app, parts, data, notify, operation))
                     elif len(parts) >= 3 and parts[:2] == ["api", "projects"]:
                         p = self.app.get(parts[2])
                         if len(parts) == 3:
@@ -465,7 +500,9 @@ def main():
         log.warning("No accounts configured. Provision with python -m src.accounts add USERNAME")
     secure_cookie = os.environ.get("PROXYFORGE_SECURE_COOKIE", "1") != "0"
     # Handler serializes mutable state; image requests can overlap.
-    with ThreadingHTTPServer((args.host, args.port), handler_for(app, secure_cookie=secure_cookie)) as server:
+    handler = handler_for(app, secure_cookie=secure_cookie)
+    with ThreadingHTTPServer((args.host, args.port), handler) as server:
+        server.service_actions = handler.sweep_prints
         print(f"Magic · Soriano: http://localhost:{args.port}", flush=True)
         try:
             server.serve_forever()
