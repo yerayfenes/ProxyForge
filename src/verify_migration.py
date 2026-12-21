@@ -63,6 +63,14 @@ def audit(root):
     if isinstance(variants, dict):
         report["variants"] = len(variants)
     check_records(variants, "shared-art")
+    shared_custom = output / "shared-art" / "custom_tokens.json"
+    if shared_custom.is_file():
+        data = read(shared_custom, {})
+        if isinstance(data, dict):
+            for key, record in data.items():
+                check(record.get("front_path"), f"shared custom/{key}/front")
+                if record.get("back_path"):
+                    check(record["back_path"], f"shared custom/{key}/back")
     users_dir = output / "users"
     # Include retained data of disabled users as well as current accounts.
     for folder in sorted(users_dir.iterdir()) if users_dir.is_dir() else []:
@@ -70,13 +78,19 @@ def audit(root):
             continue
         user = folder / "output"
         for name in ("art_bank.json", "uploads.json", "preferences.json",
-                     "art_style.json", "art_catalog.json", "art_languages.json"):
+                     "art_style.json", "art_catalog.json", "art_languages.json", "custom_tokens.json"):
             path = user / name
             if not path.is_file():
                 continue
             data = read(path, {})
             if name == "art_bank.json":
                 check_records(data, folder.name + "/art_bank")
+            elif name == "custom_tokens.json":
+                if isinstance(data, dict):
+                    for key, record in data.items():
+                        check(record.get("front_path"), f"{folder.name}/custom/{key}/front")
+                        if record.get("back_path"):
+                            check(record["back_path"], f"{folder.name}/custom/{key}/back")
             elif name == "uploads.json":
                 if not isinstance(data, dict):
                     report["errors"].append(f"{path}: expected an object")

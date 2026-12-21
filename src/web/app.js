@@ -2,6 +2,7 @@
 const $ = id => document.getElementById(id);
 let projects = [], selected = new Set(), current = null, showTokens = false;
 let multiuser=false;
+let activeStyle=null, tokenBank=[];
 let preferences={sync_art_across_projects:true,auto_download_pdf:true};
 const preferenceFields={sync_art_across_projects:"pref-sync-art",auto_download_pdf:"pref-auto-pdf"};
 function displayPreferences(saved){
@@ -98,8 +99,11 @@ function counts() {
 }
 function styleLabel(style){return (style.source?style.source+" · ":"")+(style.frame==="full-art"?"Full art":style.frame==="standard"?"Marco clásico":"Cualquier marco")+(style.keywords?" · "+style.keywords:"");}
 async function refresh() {
-  const style=await api("/api/art-style");
-  $("preferred-style").textContent="Estilo preferido: "+styleLabel(style);
+  const style=activeStyle=await api("/api/art-style");
+  $("preferred-style").textContent=styleLabel(style);
+  $("style-current-frame").textContent=style.frame==="full-art"?"Full art":style.frame==="standard"?"Clásico":"Cualquiera";
+  $("style-current-source").textContent=style.source||"Cualquier autor";
+  $("style-current-keywords").textContent=style.keywords||"Sin etiquetas";
   projects = await api("/api/projects");
   selected = new Set([...selected].filter(id=>projects.some(p=>p.id===id)));
   drawProjects();
@@ -115,7 +119,12 @@ async function drawDetail() {
   const custom=current.kind==="custom_tokens";
   $("stats").textContent=custom?current.tokens+" tokens personalizados":current.cards+" cartas · "+current.tokens+" fichas";
   $("custom-panel").hidden=!custom;$("deck-art-toolbar").hidden=custom;$("deck-tab").hidden=custom;$("retry").hidden=custom;
-  $("warnings").replaceChildren(...current.warnings.map(x=>el("p",x,"warning")));
+  $("metric-cards").textContent=current.cards;$("metric-tokens").textContent=current.tokens;
+  $("metric-missing").textContent=current.entries.filter(c=>!c.excluded&&isMissing(c)).length;
+  $("project-style").textContent=custom?"Fichas personalizadas · imágenes propias":"Estilo preferido: "+(activeStyle?styleLabel(activeStyle):"");
+  $("current-back-name").textContent=current.common_back;
+  $("common-back-preview").src="/api/projects/"+current.id+"/common-back?v="+imageRevision;
+  $("common-back-preview").onclick=null;
   const backs=await api("/api/backs");
   $("back").replaceChildren();
   for(const name of backs){const o=el("option",name);o.value=name;$("back").append(o);}
@@ -132,6 +141,7 @@ function drawCards() {
   $("missing-tab").classList.toggle("active",missingOnly);
   const custom=current.kind==="custom_tokens";
   $("manual").hidden=custom||!showTokens||missingOnly;
+  $("token-bank-toolbar").hidden=!multiuser||!showTokens||missingOnly;
   $("quality-filter").options[2].disabled=custom;
   const active=current.entries.filter(c=>!c.excluded);
   const missing=active.filter(isMissing).length;
@@ -171,6 +181,7 @@ function drawCards() {
     const label=el("label","Copias");const input=el("input");input.type="number";input.min=c.token?"0":"1";input.max="999";input.value=c.excluded?0:c.quantity;
     input.onchange=()=>run(()=>changeCard(c.index,{quantity:Number(input.value)}),"Guardando cantidad…");
     label.append(input);box.append(label);
+    if(custom&&multiuser&&c.front&&!c.excluded){const share=el("button","Compartir en banco","secondary");share.onclick=()=>run(async()=>{if(!confirm("¿Compartir las imágenes de esta ficha con todos los usuarios de ProxyForge? No se comparte el proyecto ni su cantidad."))return;await api("/api/projects/"+current.id+"/share-token",{index:c.index,confirm:true});},"Compartiendo ficha…");box.append(share);}
     const b=el("button",custom?"Cambiar anverso":c.requires_back?"Revisar caras oficiales":"Elegir arte","secondary");b.onclick=()=>run(()=>openArts(c.index,"front"),"Buscando artes…");box.append(b);
     if(custom||c.requires_back||c.back_name){const back=el("button",custom?"Cambiar reverso":"Revisar reverso","secondary");back.onclick=()=>run(()=>openArts(c.index,"back"),"Buscando reverso…");box.append(back);}
     if(!custom&&isMissing(c)){const edit=el("button","Editar nombre de búsqueda","secondary");edit.onclick=()=>run(()=>openArts(c.index,(!c.front||c.requires_back)?"front":"back",false),"Abriendo búsqueda…");box.append(edit);const manual=el("button","Subir imagen faltante");manual.onclick=()=>run(()=>openArts(c.index,c.front?"back":"front",false),"Abriendo carta…");box.append(manual);}
@@ -316,6 +327,36 @@ $("confirm-remove").onclick=()=>run(async()=>{
   await refresh();
   if(projects.length)await openProject(projects[0].id);
 },"Eliminando proyecto…");
+$("view-common-back").onclick=()=>{$("large-common-back").src=$("common-back-preview").src;$("back-preview-dialog").showModal();};
+$("close-back-preview").onclick=()=>$("back-preview-dialog").close();
+$("edit-common-back").onclick=()=>{$("project-settings").open=true;$("back").focus();};
+async function loadTokenBank(){tokenBank=await api("/api/custom-token-bank");drawTokenBank();}
+function drawTokenBank(){
+  const q=$("token-bank-search").value.trim().toLocaleLowerCase(),filter=$("token-bank-filter").value;
+  $("token-bank-items").replaceChildren();
+  const items=tokenBank.filter(t=>t.name.toLocaleLowerCase().includes(q)&&(filter==="all"||t.scope===filter));
+  $("token-bank-status").textContent=items.length+" fichas disponibles";
+  for(const t of items){
+    const card=el("div",undefined,"card"), faces=el("div",undefined,"faces");
+    for(const [url,label] of [[t.front_url,"Anverso"],[t.back_url,"Reverso"]])if(url){const img=el("img");img.src=url;img.alt=t.name+" · "+label;img.loading="lazy";faces.append(img);}
+    card.append(faces,el("span",t.name,"name"),el("small",(t.scope==="private"?"Personal":"Compartida")+" · "+(t.back_mode==="same"?"Mismo reverso":t.back_mode==="custom"?"Dos imágenes":"Reverso común del destino")));
+    const add=el("button","Añadir al proyecto");add.onclick=()=>run(async()=>{
+      if(current.kind!=="custom_tokens"&&t.scope==="private"&&!confirm("Al añadirla a un mazo normal, sus imágenes se compartirán. ¿Continuar?"))return;
+      await update("/bank-token",{id:t.id,scope:t.scope,quantity:Number($("token-bank-qty").value),confirm:true});
+      $("token-bank-dialog").close();
+    },"Añadiendo ficha del banco…");card.append(add);
+    if(t.scope==="private"){const share=el("button","Compartir","secondary");share.onclick=()=>run(async()=>{
+      if(!confirm("¿Compartir esta ficha con todos los usuarios?"))return;
+      await api("/api/custom-token-bank/share",{id:t.id,confirm:true});await loadTokenBank();
+    },"Compartiendo ficha…");card.append(share);}
+    $("token-bank-items").append(card);
+  }
+  if(!items.length)$("token-bank-items").append(el("p","No hay fichas con estos filtros.","empty-state"));
+}
+$("open-token-bank").onclick=()=>run(async()=>{$("token-bank-search").value="";$("token-bank-filter").value="all";$("token-bank-qty").value=1;await loadTokenBank();$("token-bank-dialog").showModal();},"Cargando banco…");
+$("close-token-bank").onclick=()=>$("token-bank-dialog").close();
+$("token-bank-search").oninput=drawTokenBank;
+$("token-bank-filter").onchange=drawTokenBank;
 $("new-custom").onclick=()=>{$("new-custom-name").value="";$("new-custom-dialog").showModal();$("new-custom-name").focus();};
 $("close-custom").onclick=()=>$("new-custom-dialog").close();
 $("new-custom-form").onsubmit=e=>{e.preventDefault();run(async()=>{

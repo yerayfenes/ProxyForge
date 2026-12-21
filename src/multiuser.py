@@ -16,6 +16,7 @@ from .projects import Project, ProjectStore
 from .shared_bank import SharedBank
 from .soriano import Soriano
 from .tokens import custom_token_name
+from .token_bank import CustomTokenBank
 from .strategies.local import LocalStrategy
 
 
@@ -28,6 +29,8 @@ class MultiUserSoriano(Soriano):
         self.upload_index = Path(root) / "output" / "uploads.json"
         self.uploads = json.loads(self.upload_index.read_text(encoding="utf-8")) if self.upload_index.is_file() else {}
         super().__init__(root, strategy)
+        self.private_tokens = CustomTokenBank(self.output / "custom_tokens.json", self.shared)
+        self.public_tokens = CustomTokenBank(self.shared.directory / "custom_tokens.json", self.shared)
 
     def preview_cache(self):
         return self.shared.previews
@@ -284,6 +287,96 @@ class MultiUserSoriano(Soriano):
                 if current.card.back_name and name_key(current.card.back_name, True) == record["key"]:
                     current = self._use(current, record, "back")
                 p.resolved[j] = current
+
+    def remember_custom_token(self, item):
+        return self.private_tokens.remember(item)
+
+    def add_custom_token(self, p, data):
+        p = super().add_custom_token(p, data)
+        self.remember_custom_token(p.resolved[-1])
+        return p
+
+    def change_custom_token(self, p, i, data):
+        self.remember_custom_token(self.index(p, i))
+        p = super().change_custom_token(p, i, data)
+        self.remember_custom_token(self.index(p, i))
+        return p
+
+    def discover_private_tokens(self):
+        # Backfill existing projects (including archived ones) without sharing.
+        archived = self.output / "deleted-projects"
+        for project in self.store.list() + ProjectStore(archived).list():
+            if project.kind == "custom_tokens":
+                for item in project.resolved:
+                    self.remember_custom_token(item)
+
+    def token_bank_options(self):
+        self.discover_private_tokens()
+        result = []
+        for scope, bank in (("private", self.private_tokens), ("shared", self.public_tokens)):
+            for record in bank.list():
+                base = "/api/custom-token-bank/" + scope + "/" + record["id"]
+                result.append({"id": record["id"], "name": record["name"],
+                               "scope": scope, "back_mode": record["back_mode"],
+                               "front_url": base + "/front",
+                               "back_url": base + "/back" if record.get("back_path") else None})
+        return sorted(result, key=lambda r: (r["name"].casefold(), r["scope"]))
+
+    def token_bank_record(self, scope, identifier):
+        if scope == "private":
+            return self.private_tokens.get(identifier)
+        if scope == "shared":
+            return self.public_tokens.get(identifier)
+        raise ValueError("Banco de fichas no válido.")
+
+    def token_bank_image(self, scope, identifier, face):
+        record = self.token_bank_record(scope, identifier)
+        if face not in ("front", "back") or not record.get(face + "_path"):
+            raise ValueError("Cara no disponible.")
+        return Path(record[face + "_path"])
+
+    def share_bank_token(self, identifier):
+        record = self.private_tokens.get(identifier)
+        return self.public_tokens.save_record(record)
+
+    def share_project_token(self, p, index):
+        if p.kind != "custom_tokens":
+            raise ValueError("Abre un proyecto de fichas personalizadas.")
+        record = self.remember_custom_token(self.index(p, int(index)))
+        if not record:
+            raise ValueError("La ficha no tiene todas sus imágenes.")
+        return self.share_bank_token(record["id"])
+
+    def add_bank_token(self, p, data):
+        record = self.token_bank_record(data.get("scope"), data.get("id"))
+        qty = int(data.get("quantity", 1))
+        if not 1 <= qty <= 999:
+            raise ValueError("Cantidad no válida.")
+        if p.kind != "custom_tokens" and data.get("scope") == "private":
+            if data.get("confirm") is not True:
+                raise ValueError("Confirma que las imágenes se compartirán.")
+            self.public_tokens.save_record(record)
+        name = record["name"]
+        if p.kind != "custom_tokens" and not custom_token_name(name):
+            name = "custom: " + name
+        front = Path(record["front_path"])
+        back = Path(record["back_path"]) if record.get("back_path") else None
+        art = "file:" + self.register_upload("bank-" + front.name, front)
+        back_art = "file:" + self.register_upload("bank-" + back.name, back) if back else None
+        back_name = name if back == front else (name + " · reverso" if back else None)
+        item = ResolvedCard(card=DeckCard(name=name, quantity=qty, art=art,
+                            back_name=back_name, back_art=back_art),
+                            front_path=front, back_path=back)
+        p.resolved.append(item)
+        if p.kind == "custom_tokens":
+            self.remember_custom_token(item)
+        else:
+            self.publish(item, True, "front")
+            if back:
+                self.publish(item, True, "back")
+            self.save_selections()
+        self.store.save(p)
+        return p
 
     def shared_options(self, p, i, face="front"):
         if face not in ("front", "back"):

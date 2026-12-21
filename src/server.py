@@ -123,6 +123,12 @@ def handler_for(app, secure_cookie=True):
                 elif multi and len(parts) == 5 and parts[:2] == ["api", "projects"] and parts[3] == "shared-arts":
                     self.json(self.app.public_options(self.app.get(parts[2]), int(parts[4]),
                               query.get("face", ["front"])[0]))
+                elif multi and parts == ["api", "custom-token-bank"]:
+                    self.json(self.app.token_bank_options())
+                elif multi and len(parts) == 5 and parts[:2] == ["api", "custom-token-bank"]:
+                    self.preview(self.app.token_bank_image(parts[2], parts[3], parts[4]), trimmed=True)
+                elif len(parts) == 4 and parts[:2] == ["api", "projects"] and parts[3] == "common-back":
+                    self.preview(self.app.get(parts[2]).common_back)
                 elif parts == ["api", "projects"]:
                     self.json([self.app.summary(p) for p in self.app.store.list()])
                 elif parts == ["api", "preferences"]:
@@ -226,6 +232,10 @@ def handler_for(app, secure_cookie=True):
                                 errors.append(str(exc))
                         notify("Importación finalizada", len(results)+len(errors), total)
                         self.json({"projects": results, "errors": errors})
+                    elif multi and parts == ["api", "custom-token-bank", "share"]:
+                        if data.get("confirm") is not True:
+                            raise ValueError("Confirma que quieres compartir la ficha.")
+                        self.json(self.app.share_bank_token(data["id"]))
                     elif parts == ["api", "custom-project"]:
                         self.json(self.app.detail(self.app.create_token_project(data.get("name", ""))), 201)
                     elif parts == ["api", "order"]:
@@ -259,6 +269,13 @@ def handler_for(app, secure_cookie=True):
                             return
                         elif len(parts) == 5 and parts[3] == "scan":
                             p = self.app.scan_card(p, int(parts[4]), fresh=bool(data.get("fresh")), best=bool(data.get("best")))
+                        elif multi and parts[3:] == ["share-token"]:
+                            if data.get("confirm") is not True:
+                                raise ValueError("Confirma que quieres compartir la ficha.")
+                            self.json(self.app.share_project_token(p, data["index"]))
+                            return
+                        elif multi and parts[3:] == ["bank-token"]:
+                            p = self.app.add_bank_token(p, data)
                         elif parts[3:] == ["custom-tokens"]:
                             p = self.app.add_custom_token(p, data)
                         elif parts[3:] == ["reduce-tokens"]:
