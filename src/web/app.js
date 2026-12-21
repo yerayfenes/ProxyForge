@@ -308,6 +308,10 @@ async function openArts(i,face="front",search=true){
   const c=current.entries.find(x=>x.index===i);
   $("art-title").textContent=(face==="back"?(c.back_name||c.name)+" · Reverso":c.name+" · Anverso");
   $("official-confirm-wrap").hidden=!c.requires_back;
+  const canDeclareCustom=c.token&&!c.requires_back&&current.kind!=="custom_tokens"&&(face==="front"||Boolean(c.back_name))&&!(face==="front"?c.name:c.back_name||"").toLowerCase().startsWith("custom:");
+  $("custom-token-face").checked=false;
+  $("custom-token-face-wrap").hidden=!canDeclareCustom;
+  $("custom-token-face-help").hidden=!canDeclareCustom;
   $("original-reference").textContent="Referencia original: "+(face==="back"?(c.back_name||c.name):c.name);
   $("lookup-name").value=face==="back"?(c.back_search_name||c.back_name||c.name):(c.search_name||c.name);
   const custom=current.kind==="custom_tokens";
@@ -676,7 +680,7 @@ $("art-search").onsubmit=e=>{e.preventDefault();run(()=>arts(false),"Buscando ar
 $("more").onclick=()=>run(()=>arts(true),"Buscando más artes…");
 $("art-refresh").onclick=()=>run(()=>arts(false,true),"Buscando desde cero…");
 $("art-best").onclick=()=>run(async()=>{$("query").value="";await arts(false);},"Mostrando estilo preferido…");
-$("save-art-upload").onclick=()=>run(async()=>{const f=$("art-upload").files[0];if(!f)throw new Error("Selecciona una imagen.");if(f){await changeCard(artIndex,{image:await encodeFile(f),face:artFace,confirm_official:$("official-confirm").checked});$("art-dialog").close();}},"Guardando imagen…");
+$("save-art-upload").onclick=()=>run(async()=>{const f=$("art-upload").files[0];if(!f)throw new Error("Selecciona una imagen.");if(f){await changeCard(artIndex,{image:await encodeFile(f),face:artFace,confirm_official:$("official-confirm").checked,custom_token_face:$("custom-token-face").checked});$("art-dialog").close();}},"Guardando imagen…");
 $("edit-preference").onclick=()=>run(async()=>{
   const style=await api("/api/art-style");$("style-frame").value=style.frame;$("style-source").value=style.source;$("style-keywords").value=style.keywords||"";
   $("style-preference-dialog").showModal();
