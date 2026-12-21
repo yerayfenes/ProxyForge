@@ -136,6 +136,18 @@ Use a Docker Standalone Git stack:
   `PROXYFORGE_NAS_IMAGES_DIR=/mnt/proxyforge-nas/images`,
   `PROXYFORGE_NAS_WORK_DIR=/mnt/proxyforge-nas/work`.
 
+For least privilege on a fresh deployment, set `PROXYFORGE_UID` and
+`PROXYFORGE_GID` to the numeric IDs of a dedicated non-root service account on
+the Docker host. The Compose defaults remain `0:0` for compatibility with
+existing installations. Before deploying with non-root IDs, grant the account
+read/write access to the three local data directories, and configure the NFS
+dataset's service identity/permissions (or dedicated Mapall mapping) so that
+the same container process can read and write both NAS directories. Preserve
+ownership of existing data until a stopped-server backup has been made; never
+recursively chown an unrelated or shared NAS tree. Verify the startup write
+probes and account login/import/PDF operations before switching an existing
+installation to non-root.
+
 Keep the default loopback binding and secure cookies when using a host HTTPS
 reverse proxy. If the reverse proxy is another container, connect it to the
 stack network and proxy to `web:8501`. See the normal Portainer deployment
