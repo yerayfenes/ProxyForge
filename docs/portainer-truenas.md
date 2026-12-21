@@ -181,6 +181,42 @@ transfer mechanism; this change does not add chunked uploads. Keep the NAS
 transfer directory mounted and writable. Large ZIP export/downloads may
 also still be subject to proxy limits.
 
+### Temporary print orders and shared printing
+
+The web UI generates temporary print files under
+`/app/output/nas-work/print-spool/<requesting-account>/<random-job-id>/`.
+They are not part of the library or the persistent PDF cache. A file is
+eligible for automatic removal 15 minutes after the origin completes a
+successful transfer, or 24 hours after generation if not downloaded.
+Use the UI's "Ya guardé los archivos" button after verifying all downloads
+to delete the complete job immediately. Interrupted origin transfers remain
+retryable, and active rendering/downloads are excluded from cleanup. Because
+a proxy may finish receiving bytes before the client saves them, successful
+origin transfer is not proof of client-side persistence. The server sweeps
+the dedicated spool periodically, including after restarts.
+
+Each account may grant print-only access to selected projects to another
+existing account by username. The recipient can combine those projects
+with their own, but cannot open or edit the owner's projects or download
+the owner's print jobs. Permissions are stored in the account SQLite
+database and can be revoked. Revocation prevents future generation but
+cannot revoke a previously generated or downloaded copy.
+
+Choose one PDF or a maximum number of A4 sheets per PDF. Each sheet
+contains nine physical card slots and two consecutive PDF pages
+(front/reverse). The order is split at whole-sheet boundaries, including
+splitting large card quantities; only the last sheet may be partially
+filled. Original image quality and duplex alignment are unchanged.
+Multiple files have individual download links to avoid browser restrictions
+on automatic bulk downloads.
+
+Existing cached orders and older API clients are not automatically migrated
+or deleted by the new temporary-spool feature. The new web UI explicitly
+requests temporary jobs. Do not remove the old PDF directory until you
+have checked whether any users still need those files. Backups must include
+the account database with its print-sharing grants; the temporary spool
+does not need backing up.
+
 ## 4. Verify before retiring Windows
 
 In the running web container's Portainer console:
